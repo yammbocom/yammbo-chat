@@ -24,6 +24,12 @@ type = "Data"
 globs = ["**/*.woff2", "**/*.png"]
 fallthrough = false
 
+# The owner's CRM: team alerts go to its hub (src/crm.ts, secret CRM_HUB_SECRET). The CRM
+# in turn reaches /panel/api/* through its own binding with PANEL_SERVICE_KEY.
+[[services]]
+binding = "CRM"
+service = "yammbo-crm"
+
 [[kv_namespaces]]
 binding = "CHAT_SESSIONS"
 id = "fa47f766a3ad426a84e721ab4ae14016"

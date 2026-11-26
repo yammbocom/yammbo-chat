@@ -47,6 +47,12 @@ export interface PanelEnv extends NotifyEnv, StoreEnv, PushEnv, BrainEnv, RagEnv
   // code so the flow can be tested without Telegram. Ignored unless the request
   // is addressed to localhost/127.0.0.1, so a stray production value is inert.
   PANEL_DEV_CODE?: string;
+  // Shared secret the CRM (crm.yammbo.com) sends in x-panel-service-key through its
+  // service binding: it stands in for the panel login, the CRM does its own.
+  PANEL_SERVICE_KEY?: string;
+  // When set (the CRM URL), the panel UI here is off: its pages redirect there, its
+  // service worker removes itself, and /panel/api/* only answers the CRM.
+  PANEL_MOVED_TO?: string;
 }
 
 const DAY_MS = 24 * 3600_000;
@@ -706,9 +712,38 @@ async function readJson(request: Request): Promise<Record<string, unknown>> {
 
 // Router -----------------------------------------------------------------------------------
 
+// Installed copies of the old panel PWA fetch this on their next update check: it
+// drops its push subscription and caches, unregisters itself and sends any open
+// window to the CRM.
+const RETIRED_SW_JS = `self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil((async () => {
+  try { const s = await self.registration.pushManager.getSubscription(); if (s) await s.unsubscribe(); } catch (_) {}
+  try { for (const k of await caches.keys()) await caches.delete(k); } catch (_) {}
+  await self.registration.unregister();
+  for (const c of await self.clients.matchAll({ type: 'window' })) { try { c.navigate(MOVED_TO); } catch (_) {} }
+})()));
+`;
+
+async function isTrustedService(request: Request, env: PanelEnv): Promise<boolean> {
+  const got = request.headers.get('x-panel-service-key');
+  if (!env.PANEL_SERVICE_KEY || !got) return false;
+  // Compare digests so the comparison is constant-time and length-independent.
+  return ctEqual(await sha256Hex(got), await sha256Hex(env.PANEL_SERVICE_KEY));
+}
+
 export async function handlePanel(request: Request, env: PanelEnv, url: URL, ctx?: ExecutionContext): Promise<Response> {
   const path = url.pathname;
   const method = request.method;
+  const moved = env.PANEL_MOVED_TO && /^https:\/\/[a-z0-9.-]+(\/[A-Za-z0-9/_-]*)?$/.test(env.PANEL_MOVED_TO) ? env.PANEL_MOVED_TO : null;
+
+  if (moved && !path.startsWith('/panel/api/')) {
+    if (path === '/panel/sw.js') {
+      return new Response(`const MOVED_TO = ${JSON.stringify(moved)};\n${RETIRED_SW_JS}`, {
+        headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', ...SECURITY_HEADERS },
+      });
+    }
+    return new Response(null, { status: 302, headers: { location: moved, 'cache-control': 'no-store', ...SECURITY_HEADERS } });
+  }
 
   if (!path.startsWith('/panel/api/')) {
     const asset = ASSETS[path];
@@ -721,7 +756,9 @@ export async function handlePanel(request: Request, env: PanelEnv, url: URL, ctx
   }
 
   if (method !== 'GET' && method !== 'POST' && method !== 'DELETE') return jsonResponse({ error: 'method_not_allowed' }, 405);
-  if (method === 'POST' || method === 'DELETE') {
+  const trusted = await isTrustedService(request, env);
+  if (moved && !trusted) return jsonResponse({ error: 'moved', location: moved }, 410);
+  if (!trusted && (method === 'POST' || method === 'DELETE')) {
     // Same-origin requests made by the panel itself, nothing else.
     const origin = request.headers.get('origin');
     if (request.headers.get('x-requested-with') !== 'panel' || (origin !== null && origin !== url.origin)) {
@@ -733,7 +770,7 @@ export async function handlePanel(request: Request, env: PanelEnv, url: URL, ctx
     if (method === 'POST' && path === '/panel/api/login/start') return await loginStart(request, env, url);
     if (method === 'POST' && path === '/panel/api/login/verify') return await loginVerify(request, env, url);
 
-    if (!(await hasSession(request, env))) return jsonResponse({ error: 'unauthorized' }, 401);
+    if (!trusted && !(await hasSession(request, env))) return jsonResponse({ error: 'unauthorized' }, 401);
     if (method === 'POST' && path === '/panel/api/logout') return await logout(request, env);
     if (method === 'GET' && path === '/panel/api/push/key') {
       const keys = await getVapidKeys(env.DB);

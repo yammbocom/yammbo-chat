@@ -7,7 +7,7 @@
 // the lead format Yambo receives is consistent across the social and web
 // channels. Each sender returns { ok, info } and never throws.
 
-export interface NotifyEnv {
+export interface NotifyEnv extends CrmEnv {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
   WHATSAPP_ACCESS_TOKEN?: string;
@@ -27,6 +27,7 @@ export interface NotifyEnv {
 export type SendResult = { ok: boolean; info: string };
 
 import { leadEmail, SAFE_EMAIL_RE, visitorReplyEmail, type RenderedEmail } from './email';
+import { crmAlert, crmConfigured, type CrmEnv } from './crm';
 
 export function escapeHtml(s: unknown): string {
   return String(s ?? '—').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -165,12 +166,24 @@ export async function alertLead(env: NotifyEnv, { title, fields, sessionId }: Le
     .slice(0, 900);
   const waVars = [title, 'Chat Web (yammbo.com)', fields['Nombre'] || '—', datos || 'sin datos', fields['Email'] || '—'];
 
-  const [telegram, email, whatsapp] = await Promise.all([
-    sendTelegram(env, tgLines.join('\n')),
+  // Primary: the owner's CRM (inbox + web push). Telegram only when the CRM did not reach anyone.
+  const toCrmOrTelegram = async (): Promise<Record<string, SendResult>> => {
+    if (!crmConfigured(env)) return { telegram: await sendTelegram(env, tgLines.join('\n')) };
+    const name = (fields['Nombre'] || '').trim();
+    const r = await crmAlert(env, {
+      level: 'info', push: true, link: '/chat/contactos',
+      title: `Nuevo contacto del chat${name ? ': ' + name : ''}`,
+      body: Object.entries(fields).map(([k, v]) => `${k}: ${v}`).join('\n'),
+    });
+    const crm = { ok: r.delivered, info: r.info };
+    return r.delivered ? { crm } : { crm, telegram: await sendTelegram(env, tgLines.join('\n')) };
+  };
+  const [first, email, whatsapp] = await Promise.all([
+    toCrmOrTelegram(),
     sendEmail(env, leadEmail({ fields, sessionId }), { replyTo }),
     env.WHATSAPP_LEAD_ALERTS === '1' ? sendWhatsApp(env, waVars) : null,
   ]);
 
   // A disabled channel is left out, so the panel shows no ✗ whatsapp badge for it.
-  return whatsapp ? { telegram, email, whatsapp } : { telegram, email };
+  return whatsapp ? { ...first, email, whatsapp } : { ...first, email };
 }
