@@ -102,6 +102,9 @@ WHATSAPP_ALERT_TEMPLATE_LANG = "es"
 ZEPTOMAIL_FROM_EMAIL = "support@yammbo.com"
 ZEPTOMAIL_FROM_NAME = "Yammbo"
 AGENT_ALERT_EMAIL = "support@yammbo.com"
+# The team inbox moved to the CRM (crm.yammbo.com/chat): /panel redirects there, its service
+# worker unregisters itself and /panel/api answers 410 except to the CRM (PANEL_SERVICE_KEY).
+PANEL_MOVED_TO = "https://crm.yammbo.com/chat"
 
 [observability]
 enabled = true

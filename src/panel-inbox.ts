@@ -167,6 +167,29 @@ export async function setMode(env: InboxEnv, id: string, body: { mode?: unknown 
   return ok({ mode, changed: true });
 }
 
+// "Where do we write to you?": a system line that makes the widget show the quick contact
+// card (email or WhatsApp). Once a minute at most, and not when contact details exist.
+export async function askContact(env: InboxEnv, id: string): Promise<Out> {
+  const db = env.DB!;
+  const now = Date.now();
+  const res = await db.batch([
+    db.prepare('SELECT mode FROM conversations WHERE id = ?').bind(id),
+    db.prepare('SELECT COUNT(*) AS n FROM leads WHERE session_id = ?').bind(id),
+    db.prepare("SELECT MAX(created_at) AS at FROM messages WHERE session_id = ? AND role = 'system' AND content = ?").bind(id, SYS.askContact),
+  ]);
+  if (!(res[0].results ?? []).length) return fail('not_found', 404);
+  if (!isStrongId(id)) return fail('legacy_session', 409);
+  if ((((res[1].results ?? [])[0] as { n?: number })?.n ?? 0) > 0) return fail('has_contact', 409);
+  const last = ((res[2].results ?? [])[0] as { at?: number | null })?.at ?? 0;
+  if (last && now - last < 60_000) return ok({ changed: false });
+  const msgId = crypto.randomUUID();
+  await db
+    .prepare('INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(msgId, id, 'system', SYS.askContact, now)
+    .run();
+  return ok({ changed: true, message: { id: msgId, role: 'system', content: SYS.askContact, createdAt: now } });
+}
+
 // Resolve / reopen. Resolving hands the conversation back to the assistant (the
 // visitor's next message reopens it) and, when the team took part, asks the visitor
 // for a rating (csat_requested; answered at most once, see saveCsat).

@@ -20,6 +20,8 @@ export const SYS = {
   joined: 'sys:joined',
   returned: 'sys:returned',
   resolved: 'sys:resolved',
+  askContact: 'sys:ask_contact', // the team asked the visitor where to write back
+  contact: 'sys:contact', // the visitor left an email or a WhatsApp number in the chat
 } as const;
 
 export function isStrongId(v: unknown): v is string {
@@ -113,6 +115,9 @@ export interface LivePoll {
   messages: Array<{ id: string; role: 'agent' | 'system'; content: string; created_at: number }>;
   // The team asked for a rating and the visitor has not answered yet.
   csat: boolean;
+  // have: the visitor already left contact details (form or quick card) in this conversation.
+  // askedAt: created_at of the team's latest "where do we write to you?" request (0 = never).
+  contact: { have: boolean; askedAt: number };
 }
 
 // What the widget polls: the team's messages and system lines after `after`, plus
@@ -133,7 +138,14 @@ export async function listLiveMessages(env: StoreEnv, sessionId: string, after: 
          ORDER BY created_at ASC LIMIT 50`,
       )
       .bind(sessionId, after),
+    db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM leads WHERE session_id = ?1) AS n,
+                (SELECT MAX(created_at) FROM messages WHERE session_id = ?1 AND role = 'system' AND content = ?2) AS asked`,
+      )
+      .bind(sessionId, SYS.askContact),
   ]);
+  const ct = (res[2].results ?? [])[0] as { n: number; asked: number | null } | undefined;
   const conv = (res[0].results ?? [])[0] as
     | { mode: Mode; status: string; csat: number | null; csat_requested: number; visitor_seen_at: number | null }
     | undefined;
@@ -159,7 +171,45 @@ export async function listLiveMessages(env: StoreEnv, sessionId: string, after: 
     status: conv.status,
     messages,
     csat: conv.csat_requested === 1 && conv.csat === null,
+    contact: { have: (ct?.n ?? 0) > 0, askedAt: ct?.asked ?? 0 },
   };
+}
+
+// Quick contact from the chat: one field, an email or a phone number (WhatsApp).
+// Null when it is neither.
+export function parseContact(v: unknown): { email: string; phone: string } | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim().slice(0, 160);
+  if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s)) return { email: s.toLowerCase(), phone: '' };
+  const digits = s.replace(/[\s().-]/g, '');
+  if (/^\+?\d{7,15}$/.test(digits)) return { email: '', phone: digits };
+  return null;
+}
+
+// The conversation the quick contact belongs to (null = unknown session).
+// Conversation the contact belongs to, plus how many leads it already has and whether this
+// exact email/phone is one of them (repeat submits must not create rows or push again).
+export async function contactTarget(
+  env: StoreEnv, sessionId: string, email = '', phone = '',
+): Promise<{ city: string | null; country: string | null; product: string | null; leads: number; dup: boolean } | null> {
+  const row = await env.DB!
+    .prepare(
+      `SELECT city, country, product,
+        (SELECT COUNT(*) FROM leads WHERE session_id = ?1) AS leads,
+        (SELECT COUNT(*) FROM leads WHERE session_id = ?1 AND ((?2 <> '' AND email = ?2) OR (?3 <> '' AND phone = ?3))) AS dup
+       FROM conversations WHERE id = ?1`,
+    )
+    .bind(sessionId, email, phone)
+    .first<{ city: string | null; country: string | null; product: string | null; leads: number; dup: number }>();
+  return row ? { ...row, leads: Number(row.leads) || 0, dup: Number(row.dup) > 0 } : null;
+}
+
+// System line "left contact details", shown to both sides.
+export async function markContact(env: StoreEnv, sessionId: string, now = Date.now()): Promise<void> {
+  await env.DB!
+    .prepare('INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(crypto.randomUUID(), sessionId, 'system', SYS.contact, now)
+    .run();
 }
 
 // One rating per conversation: the UPDATE only matches while it was requested and

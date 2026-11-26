@@ -23,6 +23,7 @@ export const WIDGET_JS = `(function () {
   var LANG_KEY = 'yammbo-chat-lang';
   var MODE_KEY = 'yammbo-chat-mode';
   var AFTER_KEY = 'yammbo-chat-after';
+  var CONTACT_OFF_KEY = 'yammbo-chat-contact-off'; // the visitor closed the contact card: askedAt it answered (0 = the handoff one)
   var TEASER_OFF_KEY = 'yammbo-chat-teaser-off'; // sessionStorage: the visitor closed a rule teaser in this tab
   var MAX_HISTORY = 20;
 
@@ -70,7 +71,10 @@ export const WIDGET_JS = `(function () {
       teamLabel: 'Equipo Yammbo', subWaiting: 'Esperando al equipo', subHuman: 'Equipo Yammbo',
       handoffErr: 'No pudimos avisar al equipo. Inténtalo de nuevo o déjanos tus datos.',
       newMsg: 'mensaje nuevo del equipo',
-      sys: { 'sys:waiting': 'Pediste hablar con una persona', 'sys:joined': 'El equipo se unió', 'sys:returned': 'Conversación devuelta al asistente', 'sys:resolved': 'Conversación resuelta' },
+      sys: { 'sys:waiting': 'Pediste hablar con una persona', 'sys:joined': 'El equipo se unió', 'sys:returned': 'Conversación devuelta al asistente', 'sys:resolved': 'Conversación resuelta', 'sys:ask_contact': 'El equipo pidió dónde escribirte', 'sys:contact': 'Dejaste tus datos de contacto' },
+      ctTitle: '¿Dónde te escribimos?', ctSub: 'Déjanos tu email o tu WhatsApp y el equipo te responde por ahí, aunque cierres esta página.',
+      ctPh: 'Email o WhatsApp (con código de país)', ctSend: 'Enviar', ctLater: 'Ahora no', ctOk: 'Listo: te escribimos por ahí.',
+      ctBad: 'Escribe un email o un número de WhatsApp con su código de país.', ctErr: 'No se pudo guardar. Inténtalo de nuevo.',
       csatTitle: '¿Te ayudamos?', starLabel: '{n} de 5 estrellas', csatComment: 'Comentario (opcional)',
       csatSend: 'Enviar valoración', csatThanks: '¡Gracias por tu valoración!', csatErr: 'No se pudo enviar. Inténtalo de nuevo.',
       teaserClose: 'Cerrar mensaje',
@@ -110,7 +114,10 @@ export const WIDGET_JS = `(function () {
       teamLabel: 'Yammbo team', subWaiting: 'Waiting for the team', subHuman: 'Yammbo team',
       handoffErr: 'We could not notify the team. Try again or leave your details.',
       newMsg: 'new message from the team',
-      sys: { 'sys:waiting': 'You asked to talk to a person', 'sys:joined': 'The team joined', 'sys:returned': 'Conversation handed back to the assistant', 'sys:resolved': 'Conversation resolved' },
+      sys: { 'sys:waiting': 'You asked to talk to a person', 'sys:joined': 'The team joined', 'sys:returned': 'Conversation handed back to the assistant', 'sys:resolved': 'Conversation resolved', 'sys:ask_contact': 'The team asked where to write to you', 'sys:contact': 'You left your contact details' },
+      ctTitle: 'Where should we write to you?', ctSub: 'Leave your email or WhatsApp and the team will answer you there, even if you close this page.',
+      ctPh: 'Email or WhatsApp (with country code)', ctSend: 'Send', ctLater: 'Not now', ctOk: 'Done: we will write to you there.',
+      ctBad: 'Enter an email or a WhatsApp number with its country code.', ctErr: 'Could not save it. Try again.',
       csatTitle: 'Did we help?', starLabel: '{n} of 5 stars', csatComment: 'Comment (optional)',
       csatSend: 'Send rating', csatThanks: 'Thanks for your rating!', csatErr: 'Could not send. Try again.',
       teaserClose: 'Dismiss message',
@@ -327,6 +334,7 @@ export const WIDGET_JS = `(function () {
     '.yc-live{flex-shrink:0;display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid var(--yc-line);background:var(--yc-soft);font-size:12.5px;line-height:1.4;color:var(--yc-fg)}.yc-live[hidden]{display:none}.yc-live>span{flex:1 1 190px}',
     '.yc-csat{align-self:stretch;border:1px solid var(--yc-line-strong);border-radius:12px;background:var(--yc-soft);padding:14px;display:flex;flex-direction:column;gap:10px;font-size:13.5px;color:var(--yc-fg)}.yc-csat>b{font-size:14px;font-weight:600}',
     '.yc-stars{display:flex;gap:2px}.yc-star{background:transparent;border:none;cursor:pointer;color:var(--yc-muted);padding:4px;border-radius:8px;display:flex}.yc-star svg{width:28px;height:28px;fill:none}.yc-star:hover{color:var(--yc-fg)}.yc-star.yc-on{color:var(--yc-fg)}.yc-star.yc-on svg{fill:currentColor}',
+    '.yc-ask input{width:100%;min-height:40px;background:var(--yc-bg);border:1px solid var(--yc-line);border-radius:8px;padding:8px 10px;font-size:14px;color:var(--yc-fg)}.yc-ask p{margin:0;color:var(--yc-muted);font-size:13px;line-height:1.45}.yc-ask .yc-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}',
     '.yc-csat textarea{width:100%;resize:vertical;min-height:52px;background:var(--yc-bg);border:1px solid var(--yc-line);border-radius:8px;padding:8px 10px;font-size:13.5px;color:var(--yc-fg)}',
     '.yc-note{align-self:flex-start;font-size:13px;line-height:1.45;color:var(--yc-muted)}.yc-note.yc-bad{color:var(--yc-fg);font-weight:600}',
     '.yc-typing{align-self:flex-start;background:var(--yc-soft);border:1px solid var(--yc-line);border-radius:12px;border-bottom-left-radius:4px;padding:10px 14px;display:inline-flex;gap:4px}',
@@ -464,6 +472,7 @@ export const WIDGET_JS = `(function () {
   var liveMode = loadMode(); // 'bot' | 'waiting' | 'human', as last reported by the server
   var lastAt = loadLastAt(); // created_at (ms) of the newest team message already received
   var csatPending = false; // the team asked for a rating and it is still unanswered
+  var contactInfo = { have: false, askedAt: 0 }; // from the poll: details already left / latest team request
   var chatSubEl = null, liveBar = null; // header subtitle and status strip of the chat view
   // Navigation stack — drives both rendering and the device back button.
   // Bottom of the stack is always 'home'. Each forward navigation pushes a
@@ -722,6 +731,7 @@ export const WIDGET_JS = `(function () {
       else { addMsg(m.role, m.content, false); if (m.role === 'assistant' && m.id) addThumbs(m); }
     });
     if (csatPending) addCsat();
+    if (wantContact()) addContactCard();
     chatBody.scrollTop = chatBody.scrollHeight;
   }
   // Empty-chat chips: product-specific when the page maps to a product.
@@ -735,8 +745,8 @@ export const WIDGET_JS = `(function () {
   function newConversation() {
     if (busy) return;
     chatLog = [];
-    liveMode = 'bot'; lastAt = 0; csatPending = false;
-    try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(MODE_KEY); localStorage.removeItem(AFTER_KEY); localStorage.setItem(SESSION_KEY, newSessionId()); } catch (_) {}
+    liveMode = 'bot'; lastAt = 0; csatPending = false; contactInfo = { have: false, askedAt: 0 };
+    try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(MODE_KEY); localStorage.removeItem(AFTER_KEY); localStorage.removeItem(CONTACT_OFF_KEY); localStorage.setItem(SESSION_KEY, newSessionId()); } catch (_) {}
     setDot(false);
     paintChat();
     paintLive();
@@ -857,6 +867,45 @@ export const WIDGET_JS = `(function () {
     });
     chatBody.appendChild(card); chatBody.scrollTop = chatBody.scrollHeight;
   }
+  // Quick contact card: one field (email or WhatsApp) -> POST /api/contact. Shown while the
+  // visitor waits for a person, and again each time the team asks, until details exist.
+  function contactOff() { try { var v = localStorage.getItem(CONTACT_OFF_KEY); return v === null ? -1 : (parseInt(v, 10) || 0); } catch (_) { return -1; } }
+  // Details saved: the card must not flash on the next page load before the poll answers.
+  function contactDone() { try { localStorage.setItem(CONTACT_OFF_KEY, '9007199254740991'); } catch (_) {} }
+  function wantContact() {
+    if (contactInfo.have || !canLive()) return false;
+    var off = contactOff();
+    return (liveMode === 'waiting' && off < 0) || contactInfo.askedAt > Math.max(off, 0);
+  }
+  function addContactCard() {
+    if (!chatBody || chatBody.querySelector('.yc-ask')) return;
+    var card = el('<div class="yc-csat yc-ask" role="group" aria-label="' + esc(t.ctTitle) + '"><b>' + esc(t.ctTitle) + '</b><p>' + esc(t.ctSub) + '</p>' +
+      '<input type="text" inputmode="email" autocomplete="email" maxlength="160" aria-label="' + esc(t.ctPh) + '" placeholder="' + esc(t.ctPh) + '">' +
+      '<div class="yc-row"><button class="yc-submit">' + esc(t.ctSend) + '</button><button class="yc-ghost">' + esc(t.ctLater) + '</button></div></div>');
+    var box = card.querySelector('input'), send = card.querySelector('.yc-submit'), later = card.querySelector('.yc-ghost');
+    function note(text, bad) { var o = card.querySelector('.yc-note'); if (o) o.remove(); card.appendChild(el('<span class="yc-note' + (bad ? ' yc-bad' : '') + '">' + esc(text) + '</span>')); }
+    function valid(v) { return /^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(v) || /^\\+?\\d{7,15}$/.test(v.replace(/[\\s().-]/g, '')); }
+    async function submit() {
+      if (send.disabled) return;
+      var v = box.value.trim();
+      if (!valid(v)) { note(t.ctBad, true); box.focus(); return; }
+      send.disabled = true;
+      try {
+        var res = await fetch(BASE + '/api/contact', { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: sessionId(), value: v, lang: lang, page: pageInfo() }) });
+        var j = await res.json().catch(function () { return {}; });
+        if (res.ok && j.ok) { contactInfo.have = true; contactDone(); card.innerHTML = '<span class="yc-note">' + esc(t.ctOk) + '</span>'; paintLive(); poll(); }
+        else { send.disabled = false; note(res.status === 429 && j.error ? j.error : res.status === 400 ? t.ctBad : t.ctErr, true); }
+      } catch (_) { send.disabled = false; note(t.ctErr, true); }
+    }
+    send.addEventListener('click', submit);
+    box.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    later.addEventListener('click', function () {
+      try { localStorage.setItem(CONTACT_OFF_KEY, String(contactInfo.askedAt || 0)); } catch (_) {}
+      card.remove();
+    });
+    chatBody.appendChild(card); chatBody.scrollTop = chatBody.scrollHeight;
+  }
   function showTyping() { var x = el('<div class="yc-typing"><span></span><span></span><span></span></div>'); chatBody.appendChild(x); chatBody.scrollTop = chatBody.scrollHeight; return x; }
 
   async function doSend(input, preset) {
@@ -959,6 +1008,7 @@ export const WIDGET_JS = `(function () {
             transcript: apiMessages(8), lang: lang,
             sessionId: sessionId(), page: pageInfo(), website: hp.querySelector('input').value }) });
         var j = await res.json().catch(function () { return {}; });
+        if (res.ok && j.ok) { contactInfo.have = true; contactDone(); }
         clear(); panel.appendChild(header(t.formTitle, { back: true }));
         var w2 = el('<div class="yc-view"><div class="yc-result">' + (res.ok && j.ok ? '<span class="yc-note">' + esc(t.fOk) + '</span>' : '<span class="yc-note yc-bad">' + esc(res.status === 429 && j.error ? j.error : t.fErr) + '</span>') + '</div></div>');
         panel.appendChild(w2); panel.appendChild(bottomNav('chat'));
@@ -1082,11 +1132,16 @@ export const WIDGET_JS = `(function () {
     if (added.length) saveHistory(chatLog);
     var newCsat = !!j.csat && !csatPending;
     csatPending = !!j.csat;
+    var ct = j.contact && typeof j.contact === 'object' ? j.contact : null;
+    var newAsk = !!ct && typeof ct.askedAt === 'number' && ct.askedAt > contactInfo.askedAt;
+    if (ct) contactInfo = { have: ct.have === true, askedAt: typeof ct.askedAt === 'number' ? ct.askedAt : 0 };
     setMode(j.mode === 'waiting' || j.mode === 'human' ? j.mode : 'bot');
     if (chatActive()) {
       added.forEach(function (e) { if (e.role === 'agent') addAgent(e.content); else addSys(e.content); });
       if (csatPending) addCsat();
-    } else if (newCsat || added.some(function (e) { return e.role === 'agent'; })) {
+      if (wantContact()) addContactCard();
+      else if (contactInfo.have) { var oldCard = chatBody.querySelector('.yc-ask'); if (oldCard && oldCard.querySelector('input')) oldCard.remove(); }
+    } else if (newCsat || (newAsk && wantContact()) || added.some(function (e) { return e.role === 'agent'; })) {
       setDot(true);
     }
   }
@@ -1105,10 +1160,12 @@ export const WIDGET_JS = `(function () {
     liveBar.innerHTML = '';
     liveBar.hidden = liveMode === 'bot';
     if (liveMode === 'waiting') {
-      liveBar.appendChild(el('<span>' + esc(t.waitingMsg) + ' ' + esc(t.waitingEmail) + '</span>'));
-      var leave = el('<button class="yc-ghost">' + esc(t.leaveData) + '</button>');
-      leave.addEventListener('click', function () { go('form'); });
-      liveBar.appendChild(leave);
+      liveBar.appendChild(el('<span>' + esc(t.waitingMsg) + (contactInfo.have ? '' : ' ' + esc(t.waitingEmail)) + '</span>'));
+      if (!contactInfo.have) {
+        var leave = el('<button class="yc-ghost">' + esc(t.leaveData) + '</button>');
+        leave.addEventListener('click', function () { go('form'); });
+        liveBar.appendChild(leave);
+      }
     } else if (liveMode === 'human') {
       liveBar.appendChild(el('<span>' + esc(t.humanOn) + '</span>'));
     }
@@ -1141,8 +1198,8 @@ export const WIDGET_JS = `(function () {
   // The team sees "who is online" from a heartbeat. Privacy by design: the id is 128
   // random bits made in memory for THIS page load (nothing is written to the browser, so
   // it cannot follow the visitor to another page). A browser that sends Global Privacy
-  // Control or Do Not Track sends nothing, unless the visitor already uses the chat (then
-  // the presence is tied to their conversation). Beats stop after 30 minutes without
+  // Control or Do Not Track sends an anonymous beat (page and language only), unless the
+  // visitor already uses the chat (then the presence is tied to their conversation). Beats stop after 30 minutes without
   // pointer, key, scroll or touch input (and while the tab is hidden) and resume on the next
   // input. The row is deleted server-side 15 minutes after the last beat (at most about 30).
   var presenceId = (function () {
@@ -1157,7 +1214,10 @@ export const WIDGET_JS = `(function () {
   function onAct() { lastAct = Date.now(); if (hbIdle) { hbIdle = false; beat(); } }
   ['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach(function (ev) { window.addEventListener(ev, onAct, { passive: true, capture: true }); });
   function privacySignal() { return navigator.globalPrivacyControl === true || navigator.doNotTrack === '1'; }
-  function presenceOn() { return !!presenceId && (!privacySignal() || started()); }
+  // With Global Privacy Control / Do Not Track (and no conversation yet) the beat is anonymous:
+  // the server keeps only the page and the language (no location, device or referrer).
+  function presenceOn() { return !!presenceId; }
+  function presenceAnon() { return privacySignal() && !started(); }
   // Hostname of an external referrer ('' for none or for any yammbo.com page).
   function refHost() {
     try {
@@ -1181,7 +1241,9 @@ export const WIDGET_JS = `(function () {
     hbBusy = true; hbLast = Date.now(); hbSent = true;
     try {
       var pg = pageInfo();
-      var body = { presenceId: presenceId, url: pg.url, title: pg.title, lang: lang, ref: refHost() };
+      var anon = presenceAnon();
+      var body = { presenceId: presenceId, url: pg.url, title: pg.title, lang: lang, ref: anon ? '' : refHost() };
+      if (anon) body.anon = true;
       if (started() && canLive()) body.sessionId = sessionId();
       var res = await fetch(BASE + '/api/presence', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), keepalive: true });
       if (res.ok) { var j = await res.json(); if (j && Array.isArray(j.messages)) onTeamMessages(j.messages); }

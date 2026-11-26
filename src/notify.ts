@@ -171,7 +171,7 @@ export async function alertLead(env: NotifyEnv, { title, fields, sessionId }: Le
     if (!crmConfigured(env)) return { telegram: await sendTelegram(env, tgLines.join('\n')) };
     const name = (fields['Nombre'] || '').trim();
     const r = await crmAlert(env, {
-      level: 'info', push: true, link: '/chat/contactos',
+      level: 'info', push: true, link: sessionId ? `/chat/c/${encodeURIComponent(sessionId)}` : '/chat/contactos',
       title: `Nuevo contacto del chat${name ? ': ' + name : ''}`,
       body: Object.entries(fields).map(([k, v]) => `${k}: ${v}`).join('\n'),
     });

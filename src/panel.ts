@@ -805,6 +805,7 @@ export async function handlePanel(request: Request, env: PanelEnv, url: URL, ctx
           if (sub === 'mode') return await run(async () => inbox.setMode(env, id, await json()));
           if (sub === 'status') return await run(async () => inbox.setStatus(env, id, await json()));
           if (sub === 'draft') return await run(() => inbox.makeDraft(env, id));
+          if (sub === 'ask-contact') return await run(() => inbox.askContact(env, id));
           if (sub === 'tags') return await run(async () => inbox.addTag(env, id, await json()));
           if (sub === 'notes') return await run(async () => inbox.addNote(env, id, await json()));
         }

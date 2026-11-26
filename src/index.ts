@@ -37,7 +37,7 @@ import { listDocs, getDoc, getBlogPosts } from './content';
 import { retrieve, reindexKb, type RagEnv } from './rag';
 import { alertLead, type NotifyEnv } from './notify';
 import { announceHandoff, announceHumanMessage, announceNewConversation, pushNewLead } from './announce';
-import { isStrongId, listLiveMessages, requestHandoff, saveCsat, takeLiveMessage } from './inbox';
+import { contactTarget, isStrongId, listLiveMessages, markContact, parseContact, requestHandoff, saveCsat, takeLiveMessage } from './inbox';
 import { cleanCity, cleanCountry, parseUserAgent } from './device';
 import { acceptProactive, heartbeat, leave, purgeLive, type PresenceBody } from './presence';
 import { listPublicTriggers, recordTriggerEvent } from './triggers';
@@ -119,6 +119,13 @@ interface HandoffRequestBody {
 interface AcceptRequestBody {
   presenceId?: unknown;
   sessionId?: unknown;
+}
+
+interface ContactRequestBody {
+  sessionId?: string;
+  value?: string;
+  lang?: string;
+  page?: unknown;
 }
 
 interface CsatRequestBody {
@@ -492,6 +499,55 @@ export default {
       } catch (e) {
         console.error('messages poll failed:', (e as Error)?.message);
         return jsonResponse({ error: 'Unavailable' }, 503, cors);
+      }
+    }
+
+    // Quick contact card inside the chat (after asking for a person, or when the team asks):
+    // one field, an email or a WhatsApp number. Saved as a lead of this conversation; the
+    // team gets the usual lead alert and a system line in the thread.
+    if (request.method === 'POST' && url.pathname === '/api/contact') {
+      if (cors['access-control-allow-origin'] === 'null') {
+        return jsonResponse({ error: 'Origin not allowed' }, 403, cors);
+      }
+      let body: ContactRequestBody;
+      try {
+        body = (await request.json()) as ContactRequestBody;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400, cors);
+      }
+      const lang = clientLang(body.lang) ?? 'en';
+      if (await isRateLimited(env.LEAD_LIMITER, request)) return jsonResponse({ error: RATE_LIMIT_MSG[lang] }, 429, cors);
+      if (!env.DB || !isStrongId(body.sessionId)) return jsonResponse({ error: 'Invalid session' }, 400, cors);
+      const c = parseContact(body.value);
+      if (!c) return jsonResponse({ error: 'invalid_contact' }, 400, cors);
+      try {
+        const conv = await contactTarget(env, body.sessionId, c.email, c.phone);
+        if (!conv) return jsonResponse({ error: 'Unknown conversation' }, 404, cors);
+        const channel = c.email ? 'Email' : 'WhatsApp';
+        // Same value again (double tap, retry) or a session flooding contacts: answer OK, store nothing.
+        if (conv.dup || conv.leads >= 3) return jsonResponse({ ok: true, channel }, 200, { ...cors, 'cache-control': 'no-store' });
+        const page = sanitizePage(body.page);
+        const leadId = crypto.randomUUID();
+        const saved = await saveLead(env, {
+          id: leadId, sessionId: body.sessionId, name: '', email: c.email, phone: c.phone, channel,
+          message: '', lang, pageUrl: page?.url ?? null,
+        });
+        if (!saved) return jsonResponse({ ok: false }, 502, cors);
+        await markContact(env, body.sessionId);
+        const where = [conv.city, conv.country].filter(Boolean).join(', ');
+        const fields: Record<string, string> = c.email ? { Email: c.email } : { 'Teléfono / WhatsApp': c.phone };
+        fields['Canal preferido'] = channel;
+        if (where) fields['Lugar'] = where;
+        if (page) fields['Página'] = page.url;
+        ctx.waitUntil(
+          alertLead(env, { title: 'Un visitante dejó su contacto en el chat', fields, sessionId: body.sessionId })
+            .then((r) => saveLeadNotify(env, leadId, r))
+            .catch((e) => console.error('contact notify failed:', (e as Error)?.message)),
+        );
+        return jsonResponse({ ok: true, channel }, 200, { ...cors, 'cache-control': 'no-store' });
+      } catch (e) {
+        console.error('contact failed:', (e as Error)?.message);
+        return jsonResponse({ ok: false }, 502, cors);
       }
     }
 

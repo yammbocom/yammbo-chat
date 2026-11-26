@@ -14,8 +14,10 @@
 //
 // Privacy by design: presence_id is made in the widget's memory for ONE page load and
 // is never stored in the browser. Without a conversation the row carries no session id.
-// The widget sends nothing when the browser sends Global Privacy Control or Do Not
-// Track (unless the visitor already uses the chat) and stops after 30 minutes without
+// When the browser sends Global Privacy Control or Do Not Track (and the visitor has not
+// used the chat), the beat is anonymous (anon: true): only the page and the language are
+// kept, never country, city, device, system, browser or referrer, so the team still sees
+// that somebody is reading that page. The widget stops after 30 minutes without
 // interaction. Rows are deleted 15 minutes after the last heartbeat (at most about 30
 // minutes, the cron runs every 15 minutes). Every query uses bound parameters.
 
@@ -60,6 +62,7 @@ export interface PresenceBody {
   title?: unknown;
   lang?: unknown;
   ref?: unknown;
+  anon?: unknown;
 }
 
 export interface Heartbeat {
@@ -76,7 +79,8 @@ export async function heartbeat(env: StoreEnv, request: Request, b: PresenceBody
   if (!page) return { ok: true, messages: [] };
   const id = b.presenceId;
   const lang = b.lang === 'es' || b.lang === 'en' ? b.lang : null;
-  const ref = cleanReferrerHost(b.ref);
+  const anon = b.anon === true;
+  const ref = anon ? null : cleanReferrerHost(b.ref);
   const sid = isStrongId(b.sessionId) ? b.sessionId : null;
 
   // session_id only sticks when that conversation exists (a made-up id links nothing). It is
@@ -94,7 +98,7 @@ export async function heartbeat(env: StoreEnv, request: Request, b: PresenceBody
 
   if (!touched) {
     if ((await hit(db, 'presence_new', 60_000, now)) > NEW_ROWS_PER_MINUTE) return { ok: true, messages: [] };
-    const client = parseUserAgent(request.headers.get('user-agent'));
+    const client = anon ? { device: null, os: null, browser: null } : parseUserAgent(request.headers.get('user-agent'));
     await db
       .prepare(
         `INSERT INTO presence (presence_id, session_id, url, title, lang, country, city, device, os, browser, first_seen, last_seen, referrer_host)
@@ -103,7 +107,7 @@ export async function heartbeat(env: StoreEnv, request: Request, b: PresenceBody
            session_id = excluded.session_id`,
       )
       .bind(
-        id, sid, page.url, page.title, lang, cleanCountry(request.cf?.country), cleanCity(request.cf?.city),
+        id, sid, page.url, page.title, lang, anon ? null : cleanCountry(request.cf?.country), anon ? null : cleanCity(request.cf?.city),
         client.device, client.os, client.browser, now, ref,
       )
       .run();
