@@ -105,6 +105,11 @@ AGENT_ALERT_EMAIL = "support@yammbo.com"
 # The team inbox moved to the CRM (crm.yammbo.com/chat): /panel redirects there, its service
 # worker unregisters itself and /panel/api answers 410 except to the CRM (PANEL_SERVICE_KEY).
 PANEL_MOVED_TO = "https://crm.yammbo.com/chat"
+# Instagram / Facebook of the Yammbo page (src/social.ts). SOCIAL_DRAFTS = "on" writes draft
+# replies for the team; anything else only stores the messages and alerts the CRM.
+FB_PAGE_ID = "1396889640182291"
+IG_BUSINESS_ID = "17841411102906499"
+SOCIAL_DRAFTS = "on"
 
 [observability]
 enabled = true

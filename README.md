@@ -122,6 +122,18 @@ Replies are also emailed to visitors who left an address, but only once `ZEPTOMA
   deploying: without the column the poll with `open=1`, and every `GET /api/messages`, fail (the query
   reads `visitor_seen_at`), and the email check errors out (no email).
 
+Instagram and Facebook (`src/social.ts`, 27-nov-2026): Meta webhooks for the Yammbo page land on
+`GET/POST /meta/webhook` (signature `X-Hub-Signature-256` with `META_APP_SECRET`, subscription check with
+`META_VERIFY_TOKEN`). Instagram DMs, Messenger messages and Instagram/Facebook comments become conversations
+with `channel` set (ids `igdm_`, `fbdm_`, `igcm_`, `fbcm_`; the public widget endpoints refuse them) and show
+up in the CRM chat inbox. PHASE 1: only a draft reply is written (`conversations.draft`, Groq only:
+`GROQ_MODEL` then `openai/gpt-oss-20b`, key `GROQ_SOCIAL_API_KEY`); price / trial / "I want to buy" get a fixed
+answer and every model answer passes an output filter. Nothing is sent to Meta: `postReply` answers 409
+for social conversations and the team replies in the Instagram / Facebook app (its echo clears the draft).
+`SOCIAL_DRAFTS = "on"` in `wrangler.toml` turns drafts on. `META_PAGE_TOKEN` is only read (sender names,
+post captions). Needs migration `migrations/0006_social.sql` applied BEFORE deploying: the panel list and
+detail read the new columns.
+
 Local testing without Telegram: put `PANEL_DEV_CODE="K7M2Q9XA"` (8 characters of the alphabet above)
 in `.dev.vars` (gitignored). It is only honoured for requests to localhost/127.0.0.1. Never set it as
 a production secret.

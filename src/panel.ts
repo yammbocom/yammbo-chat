@@ -411,12 +411,14 @@ async function listConversations(env: PanelEnv, url: URL): Promise<Response> {
   const modeParam = url.searchParams.get('mode') || '';
   const mode = modeParam === 'bot' || modeParam === 'waiting' || modeParam === 'human' ? modeParam : null;
   const tag = inbox.normalizeTag(url.searchParams.get('tag') || '');
+  const channelParam = url.searchParams.get('channel') || '';
+  const channel = channelParam === 'web' || channelParam === 'social' ? channelParam : null;
 
   const stmts = [
     db
       .prepare(
         `SELECT c.id, c.created_at, c.updated_at, c.product, c.country, c.city, c.device, c.os, c.browser, c.lang, c.msg_count,
-                c.mode, c.status, c.unread, c.csat,
+                c.mode, c.status, c.unread, c.csat, c.channel, c.social, c.draft_kind,
                 (SELECT m.content FROM messages m WHERE m.session_id = c.id AND m.role = 'user' ORDER BY m.created_at ASC LIMIT 1) AS first_question,
                 EXISTS (SELECT 1 FROM leads l WHERE l.session_id = c.id) AS has_lead,
                 (SELECT COUNT(*) FROM feedback f WHERE f.session_id = c.id AND f.rating = 1) AS up,
@@ -430,10 +432,11 @@ async function listConversations(env: PanelEnv, url: URL): Promise<Response> {
            AND (?5 IS NULL OR c.status = ?5)
            AND (?6 IS NULL OR c.mode = ?6)
            AND (?7 IS NULL OR EXISTS (SELECT 1 FROM conversation_tags t WHERE t.session_id = c.id AND t.tag = ?7))
+           AND (?8 IS NULL OR (?8 = 'web' AND c.channel IS NULL) OR (?8 = 'social' AND c.channel IS NOT NULL))
          ORDER BY c.updated_at DESC
          LIMIT ${PAGE_SIZE + 1}`,
       )
-      .bind(before, product, country, q ? likePattern(q) : null, status, mode, tag),
+      .bind(before, product, country, q ? likePattern(q) : null, status, mode, tag, channel),
   ];
   // Filter options (countries, tags in use): only needed once, with the first page.
   if (before === null) {
@@ -463,6 +466,9 @@ async function listConversations(env: PanelEnv, url: URL): Promise<Response> {
       tags: typeof r.tags === 'string' && r.tags ? r.tags.split(',') : [],
       firstQuestion: typeof r.first_question === 'string' ? r.first_question.slice(0, 300) : null,
       hasLead: r.has_lead === 1,
+      channel: r.channel ?? null,
+      social: socialSummary(r.social),
+      draftKind: r.draft_kind ?? null,
       up: r.up,
       down: r.down,
     })),
@@ -482,7 +488,8 @@ async function conversationDetail(env: PanelEnv, id: string, url: URL): Promise<
     db
       .prepare(
         `SELECT id, created_at, updated_at, page_url, product, lang, msg_count, country, city, device, os, browser,
-                mode, status, unread, last_agent_at, csat_requested, csat, csat_comment, csat_at
+                mode, status, unread, last_agent_at, csat_requested, csat, csat_comment, csat_at,
+                channel, social, draft, draft_kind, draft_at, draft_meta
          FROM conversations WHERE id = ?`,
       )
       .bind(id),
@@ -528,6 +535,12 @@ async function conversationDetail(env: PanelEnv, id: string, url: URL): Promise<
       unread: conv.unread,
       lastAgentAt: conv.last_agent_at ?? null,
       csat: { requested: conv.csat_requested === 1, score: conv.csat ?? null, comment: conv.csat_comment ?? null, at: conv.csat_at ?? null },
+      // Instagram / Facebook (social.ts). Phase 1: answered from the Meta apps, never from here.
+      channel: conv.channel ?? null,
+      social: socialSummary(conv.social),
+      draft: conv.channel
+        ? { text: conv.draft ?? null, kind: conv.draft_kind ?? null, at: conv.draft_at ?? null, meta: parseJson(conv.draft_meta) }
+        : null,
     },
     messages: messages.map((m) => ({
       id: m.id,
@@ -548,6 +561,23 @@ async function conversationDetail(env: PanelEnv, id: string, url: URL): Promise<
       ? { id: lead.id, createdAt: lead.created_at, name: lead.name, email: lead.email, phone: lead.phone, channel: lead.channel, message: lead.message, pageUrl: lead.page_url }
       : null,
   });
+}
+
+// conversations.social (JSON written by social.ts) -> the fields the panel shows.
+function socialSummary(raw: unknown): { name: string | null; username: string | null; permalink: string | null; caption: string | null } | null {
+  const j = parseJson(raw) as Record<string, unknown> | null;
+  if (!j) return null;
+  const s = (v: unknown, n: number) => (typeof v === 'string' && v ? v.slice(0, n) : null);
+  return { name: s(j.name, 120), username: s(j.username, 60), permalink: s(j.permalink, 300), caption: s(j.caption, 300) };
+}
+
+function parseJson(raw: unknown): unknown {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 // notify column: JSON of { channel: { ok, info } }. Only the ok flags leave the server.

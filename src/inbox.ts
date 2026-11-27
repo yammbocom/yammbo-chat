@@ -25,7 +25,8 @@ export const SYS = {
 } as const;
 
 export function isStrongId(v: unknown): v is string {
-  return typeof v === 'string' && /^[A-Za-z0-9_-]{32,64}$/.test(v);
+  // Instagram / Facebook conversations (social.ts) are never widget sessions.
+  return typeof v === 'string' && /^[A-Za-z0-9_-]{32,64}$/.test(v) && !/^(igdm|fbdm|igcm|fbcm)_/.test(v);
 }
 
 export interface LiveHit {

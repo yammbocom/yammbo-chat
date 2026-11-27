@@ -12,6 +12,7 @@ import { PRODUCT_NAMES, type Product } from './page';
 import { retrieve, type KbChunk, type RagEnv } from './rag';
 import { SYS, isStrongId, type Mode } from './inbox';
 import { isValidId, type StoreEnv } from './store';
+import { draftFor } from './social';
 
 export interface InboxEnv extends StoreEnv, NotifyEnv, BrainEnv, RagEnv {}
 export interface Out {
@@ -77,10 +78,13 @@ export async function postReply(env: InboxEnv, ctx: ExecutionContext | undefined
   const text = str(body.text);
   if (!text || text.length > MAX_TEXT) return fail('invalid_text', 400);
   const conv = await db
-    .prepare('SELECT mode, lang, page_url FROM conversations WHERE id = ?')
+    .prepare('SELECT mode, lang, page_url, channel FROM conversations WHERE id = ?')
     .bind(id)
-    .first<{ mode: Mode; lang: string | null; page_url: string | null }>();
+    .first<{ mode: Mode; lang: string | null; page_url: string | null; channel: string | null }>();
   if (!conv) return fail('not_found', 404);
+  // Instagram / Facebook (social.ts), phase 1: nothing is sent to Meta from here; the team
+  // answers in the Instagram / Facebook app (the echo then lands in this conversation).
+  if (conv.channel) return fail('social_reply_in_app', 409);
   // Short (legacy) ids cannot go live: the widget would never see the answer.
   if (!isStrongId(id)) return fail('legacy_session', 409);
 
@@ -390,8 +394,16 @@ export async function deleteCanned(env: InboxEnv, id: string): Promise<Out> {
 // no streaming. Capped globally (60 per hour) because every call spends LLM quota.
 export async function makeDraft(env: InboxEnv, id: string): Promise<Out> {
   const db = env.DB!;
-  const conv = await db.prepare('SELECT lang, product FROM conversations WHERE id = ?').bind(id).first<{ lang: string | null; product: string | null }>();
+  const conv = await db
+    .prepare('SELECT lang, product, channel FROM conversations WHERE id = ?')
+    .bind(id)
+    .first<{ lang: string | null; product: string | null; channel: string | null }>();
   if (!conv) return fail('not_found', 404);
+  if (conv.channel) {
+    const d = await draftFor(env, id);
+    if (!d) return fail('no_question', 400);
+    return ok({ text: d.text, provider: d.meta.provider ?? null, kind: d.kind, meta: d.meta });
+  }
   const rows = (
     await db
       .prepare("SELECT role, content FROM messages WHERE session_id = ? AND role != 'system' ORDER BY created_at DESC LIMIT 14")

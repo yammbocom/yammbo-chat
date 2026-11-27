@@ -43,6 +43,7 @@ import { acceptProactive, heartbeat, leave, purgeLive, type PresenceBody } from 
 import { listPublicTriggers, recordTriggerEvent } from './triggers';
 import { isRateLimited } from './limit';
 import { handlePanel, type PanelEnv } from './panel';
+import { isSocialId, receiveWebhook, verifySubscription, type SocialEnv } from './social';
 import { PRODUCT_NAMES, sanitizePage, type PageContext } from './page';
 import {
   isValidId,
@@ -61,7 +62,10 @@ import kbVersion from './kb-version.json';
 import geistLatin from './fonts/geist-latin.woff2';
 import geistLatinExt from './fonts/geist-latin-ext.woff2';
 
-interface Env extends BrainEnv, NotifyEnv, RagEnv, StoreEnv, PanelEnv {
+// Widget session ids: Instagram / Facebook conversation ids (social.ts) are never accepted here.
+const isWidgetId = (v: unknown): v is string => isValidId(v) && !isSocialId(v);
+
+interface Env extends BrainEnv, NotifyEnv, RagEnv, StoreEnv, PanelEnv, SocialEnv {
   ALLOWED_ORIGINS: string;
   CHAT_SESSIONS?: KVNamespace;
   SESSION_TTL_SECONDS: string;
@@ -231,6 +235,13 @@ export default {
       return handlePanel(request, env, url, ctx);
     }
 
+    // Meta webhooks (Instagram / Messenger / comments): server to server, no CORS (see social.ts).
+    if (url.pathname === '/meta/webhook') {
+      if (request.method === 'GET') return verifySubscription(env, url);
+      if (request.method === 'POST') return receiveWebhook(request, env, ctx);
+      return new Response('method not allowed', { status: 405 });
+    }
+
     if (request.method === 'OPTIONS') {
       return handlePreflight(request, env.ALLOWED_ORIGINS);
     }
@@ -326,7 +337,7 @@ export default {
       // agent took over): keep the message, count it as unread, alert the team and
       // do NOT call the LLM. The empty stream + x-chat-mode tell the widget not to
       // show "thinking"; it then polls /api/messages for the team's answer.
-      if (env.DB && isValidId(body.sessionId)) {
+      if (env.DB && isWidgetId(body.sessionId)) {
         const live = await takeLiveMessage(env, { sessionId: body.sessionId, content: lastUser.slice(0, 4000), pageUrl: page?.url ?? null });
         if (live) {
           ctx.waitUntil(announceHumanMessage(env, { sessionId: body.sessionId, city: live.city, country: live.country, text: lastUser }));
@@ -366,7 +377,7 @@ export default {
       // client, the other is parsed in waitUntil. The message id is only
       // announced when a write is going to be attempted (feedback needs it).
       let outBody = upstream.body;
-      if (env.DB && upstream.ok && upstream.body && isValidId(body.sessionId)) {
+      if (env.DB && upstream.ok && upstream.body && isWidgetId(body.sessionId)) {
         const assistantId = crypto.randomUUID();
         const [toClient, toStore] = upstream.body.tee();
         outBody = toClient;
@@ -425,7 +436,7 @@ export default {
       if (await isRateLimited(env.CHAT_LIMITER, request)) {
         return jsonResponse({ error: RATE_LIMIT_MSG.en }, 429, cors);
       }
-      if (!isValidId(body.sessionId) || !isValidId(body.messageId) || (body.rating !== 1 && body.rating !== -1)) {
+      if (!isWidgetId(body.sessionId) || !isValidId(body.messageId) || (body.rating !== 1 && body.rating !== -1)) {
         return jsonResponse({ error: 'Invalid feedback' }, 400, cors);
       }
       const stored = await saveFeedback(env, body.sessionId, body.messageId, body.rating);
@@ -445,7 +456,7 @@ export default {
       } catch {
         return done;
       }
-      if (!isValidId(body.sessionId) || (await isRateLimited(env.VISIT_LIMITER, request))) return done;
+      if (!isWidgetId(body.sessionId) || (await isRateLimited(env.VISIT_LIMITER, request))) return done;
       const page = sanitizePage({ url: body.url, title: body.title });
       if (page) await saveVisit(env, body.sessionId, page.url, page.title);
       return done;
@@ -760,7 +771,7 @@ export default {
       const page = sanitizePage(body.page);
       const saved = await saveLead(env, {
         id: leadId,
-        sessionId: isValidId(body.sessionId) ? body.sessionId : null,
+        sessionId: isWidgetId(body.sessionId) ? body.sessionId : null,
         name,
         email,
         phone,
@@ -783,7 +794,7 @@ export default {
       const results = await alertLead(env, {
         title: 'Nuevo lead desde el chat web',
         fields,
-        sessionId: isValidId(body.sessionId) ? body.sessionId : null,
+        sessionId: isWidgetId(body.sessionId) ? body.sessionId : null,
       });
       const anyOk = Object.values(results).some((r) => r.ok);
       if (saved) await saveLeadNotify(env, leadId, results);
