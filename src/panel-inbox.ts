@@ -12,7 +12,7 @@ import { PRODUCT_NAMES, type Product } from './page';
 import { retrieve, type KbChunk, type RagEnv } from './rag';
 import { SYS, isStrongId, type Mode } from './inbox';
 import { isValidId, type StoreEnv } from './store';
-import { draftFor } from './social';
+import { draftFor, isSocialId, teamReply, type Channel } from './social';
 
 export interface InboxEnv extends StoreEnv, NotifyEnv, BrainEnv, RagEnv {}
 export interface Out {
@@ -82,9 +82,12 @@ export async function postReply(env: InboxEnv, ctx: ExecutionContext | undefined
     .bind(id)
     .first<{ mode: Mode; lang: string | null; page_url: string | null; channel: string | null }>();
   if (!conv) return fail('not_found', 404);
-  // Instagram / Facebook (social.ts), phase 1: nothing is sent to Meta from here; the team
-  // answers in the Instagram / Facebook app (the echo then lands in this conversation).
-  if (conv.channel) return fail('social_reply_in_app', 409);
+  // Instagram / Facebook (social.ts): sent through Meta; the team takes the conversation over.
+  if (conv.channel) {
+    const r = await teamReply(env, id, conv.channel as Channel, text);
+    if (!r.ok) return fail(r.error === 'too_long' ? 'invalid_text' : 'social_send_failed', r.error === 'too_long' ? 400 : 502);
+    return ok({ mode: 'human', status: 'open' });
+  }
   // Short (legacy) ids cannot go live: the widget would never see the answer.
   if (!isStrongId(id)) return fail('legacy_session', 409);
 
@@ -153,7 +156,7 @@ export async function setMode(env: InboxEnv, id: string, body: { mode?: unknown 
   const cur = await db.prepare('SELECT mode FROM conversations WHERE id = ?').bind(id).first<{ mode: Mode }>();
   if (!cur) return fail('not_found', 404);
   // Taking over needs a strong id (see postReply). Handing back stays possible.
-  if (mode === 'human' && !isStrongId(id)) return fail('legacy_session', 409);
+  if (mode === 'human' && !isStrongId(id) && !isSocialId(id)) return fail('legacy_session', 409);
   if (cur.mode === mode) return ok({ mode, changed: false });
   const now = Date.now();
   await db.batch([

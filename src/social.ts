@@ -5,8 +5,15 @@
 //   POST /meta/webhook   events, signed with X-Hub-Signature-256 = HMAC-SHA256(META_APP_SECRET, raw body)
 //
 // Every message or comment becomes a conversation in the shared inbox (channel != NULL), shown
-// in the CRM under /chat. PHASE 1: the Worker only writes a DRAFT reply for the team and alerts
-// the CRM; nothing is ever sent to Meta from here (postReply refuses social conversations).
+// in the CRM under /chat, with a reply written for it (the draft). PHASE 2 (28-nov-2026):
+// - With the switch on (settings.social_autoreply = 'on', CRM > Chat > Ajustes) and the
+//   conversation in mode 'bot', the reply is SENT: a DM answer, or a public reply under the comment.
+// - Answers that need a person (price / buy / trial, the model handed off, blocked or failed
+//   answers) are sent too (they say the team will answer) and move the conversation to 'waiting':
+//   no more automatic answers there until the team hands it back. Same after AUTO_PER_CONV_HOUR.
+// - A reply written by the team in the Instagram / Facebook app (the echo) takes the conversation
+//   over (mode 'human'). Our own sends come back as echoes too: they are recognised by their text.
+// - The team can also answer from the CRM (postReply -> teamReply), which sends through Meta.
 //
 // How a draft is made (measured on 27-nov-2026, see the CRM memory notes):
 // - The reply language is decided in code and stated to the model: left to the model, short
@@ -29,7 +36,7 @@ import type { StoreEnv } from './store';
 export interface SocialEnv extends BrainEnv, RagEnv, StoreEnv, CrmEnv {
   META_APP_SECRET?: string;
   META_VERIFY_TOKEN?: string;
-  META_PAGE_TOKEN?: string; // read-only use in phase 1: sender names and post captions
+  META_PAGE_TOKEN?: string; // sender names, post captions and, from phase 2, sending replies
   GROQ_SOCIAL_API_KEY?: string; // own key for this feature; falls back to GROQ_API_KEY
   FB_PAGE_ID?: string;
   IG_BUSINESS_ID?: string;
@@ -44,6 +51,13 @@ const FALLBACK_MODEL = 'openai/gpt-oss-20b';
 const DRAFTS_PER_HOUR = 60;
 const HOUR_MS = 3600_000;
 const MAX_IN = 2000;
+const AUTO_KEY = 'social_autoreply'; // settings row: 'on' = send replies, anything else = drafts only
+const AUTO_PER_CONV_HOUR = 5; // a person (or another bot) cannot keep ours talking forever
+const AUTO_PER_HOUR = 120;
+const OWN_ECHO_MS = 15 * 60_000;
+const MAX_OUT_DM = 1000; // Instagram's DM limit, in UTF-8 BYTES (Messenger allows 2000 characters)
+const MAX_OUT_COMMENT = 2000;
+const SEND_DEADLINE_MS = 21_000;
 
 export const CHANNEL_LABEL: Record<Channel, string> = {
   instagram: 'Instagram DM',
@@ -223,10 +237,15 @@ interface SocialInfo {
 async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
   const db = env.DB!;
   const now = Date.now();
+  const t0 = now;
   const existing = await db
-    .prepare('SELECT social, lang, product FROM conversations WHERE id = ?')
+    .prepare('SELECT social, lang, product, mode FROM conversations WHERE id = ?')
     .bind(ev.convId)
-    .first<{ social: string | null; lang: string | null; product: string | null }>();
+    .first<{ social: string | null; lang: string | null; product: string | null; mode: string | null }>();
+
+  // Our own reply coming back (the echo of a DM we sent, the webhook of our comment): deliver()
+  // stored it before sending. Matched by text, since the echo can arrive before Meta's answer.
+  if (ev.fromTeam && existing && (await isOwnEcho(db, ev.convId, ev.text, now))) return;
 
   // Who wrote, and about which post: looked up once per conversation.
   let info: SocialInfo = existing?.social ? safeJson<SocialInfo>(existing.social) ?? { from: ev.personId } : { from: ev.personId };
@@ -240,6 +259,7 @@ async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
   // Message and conversation in one transaction: the message insert is the dedupe (Meta retries
   // carry the same id) and the conversation upsert only runs when it inserted a row (changes() = 1),
   // so concurrent first events of one conversation cannot lose a message or double-count it.
+  // New conversations start in mode 'bot' (the assistant may answer when the switch is on).
   const team = ev.fromTeam ? 1 : 0;
   const res = await db.batch([
     db
@@ -248,7 +268,7 @@ async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
     db
       .prepare(
         `INSERT INTO conversations (id, created_at, updated_at, product, lang, msg_count, mode, status, unread, channel, social, last_agent_at)
-         SELECT ?1, ?2, ?2, ?3, ?4, 1, 'human', 'open', 1 - ?5, ?6, ?7, CASE WHEN ?5 = 1 THEN ?2 END
+         SELECT ?1, ?2, ?2, ?3, ?4, 1, CASE WHEN ?5 = 1 THEN 'human' ELSE 'bot' END, 'open', 1 - ?5, ?6, ?7, CASE WHEN ?5 = 1 THEN ?2 END
          WHERE changes() = 1
          ON CONFLICT(id) DO UPDATE SET
            updated_at = ?2,
@@ -256,7 +276,8 @@ async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
            unread = CASE WHEN ?5 = 1 THEN 0 ELSE unread + 1 END,
            status = CASE WHEN ?5 = 1 THEN status ELSE 'open' END,
            last_agent_at = CASE WHEN ?5 = 1 THEN ?2 ELSE last_agent_at END,
-           -- the team answered from the Instagram / Facebook app: the draft is no longer needed
+           -- the team answered from the Instagram / Facebook app: it takes the conversation over
+           mode = CASE WHEN ?5 = 1 THEN 'human' ELSE mode END,
            draft = CASE WHEN ?5 = 1 THEN NULL ELSE draft END,
            draft_kind = CASE WHEN ?5 = 1 THEN NULL ELSE draft_kind END`,
       )
@@ -265,20 +286,200 @@ async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
   if ((res[0].meta?.changes ?? 0) === 0) return; // Meta retry of an event we already have
   if (ev.fromTeam) return;
 
-  const d = env.SOCIAL_DRAFTS === 'on' ? await draftFor(env, ev.convId) : null;
+  // Only a photo, audio, sticker or story reaction: a person looks at it (no draft, no model call).
+  const attachment = /^\[[^\]]*\]$/.test(ev.text);
+  const d = env.SOCIAL_DRAFTS === 'on' && !attachment ? await draftFor(env, ev.convId) : null;
   const who = info.username ? `@${info.username}` : info.name || 'Alguien';
-  const urgent = d?.meta.intent !== undefined || d?.meta.flags.includes('handoff');
-  await crmAlert(env, {
-    level: urgent ? 'warn' : 'info',
-    title: `${CHANNEL_LABEL[ev.channel]}: ${who}${d?.meta.intent ? ' pregunta por precios o contratar' : ''}`,
-    body: `«${ev.text.slice(0, 500)}»${d ? `\n\nBorrador: ${d.text}` : ''}`,
-    link: `/chat/c/${ev.convId}`,
-    key: `chat:${ev.convId}`,
-    push: true,
+  const label = CHANNEL_LABEL[ev.channel];
+  const alert = (level: 'info' | 'warn', title: string, extra: string, push: boolean) =>
+    crmAlert(env, {
+      level,
+      title: `${label}: ${who}${title}`,
+      body: `«${ev.text.slice(0, 500)}»${extra}`,
+      link: `/chat/c/${ev.convId}`,
+      key: `chat:${ev.convId}`,
+      push,
+    });
+  const needsTeam = !!d && (d.kind !== 'llm' || d.meta.flags.includes('handoff'));
+  const why = d?.meta.intent ? ' pregunta por precios o contratar' : needsTeam ? ' necesita al equipo' : '';
+
+  const mode = existing?.mode ?? 'bot';
+  if (attachment) {
+    await alert('warn', ' envió un adjunto', '', true);
+    return;
+  }
+  if (!d || mode !== 'bot' || !(await autoReplyOn(db))) {
+    await alert(needsTeam ? 'warn' : 'info', why, d ? `\n\nBorrador: ${d.text}` : '', true);
+    return;
+  }
+  // A newer message of the same person arrived meanwhile: its own run answers everything.
+  const latest = await db
+    .prepare("SELECT id FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC, rowid DESC LIMIT 1")
+    .bind(ev.convId)
+    .first<{ id: string }>();
+  if (latest && latest.id !== ev.msgId) return;
+  // The team may have taken over while the draft was written (app echo or "Tomar" in the CRM).
+  const now2 = await db.prepare('SELECT mode FROM conversations WHERE id = ?').bind(ev.convId).first<{ mode: string }>();
+  if (now2?.mode !== 'bot') {
+    await alert(needsTeam ? 'warn' : 'info', why, `\n\nBorrador: ${d.text}`, true);
+    return;
+  }
+  // waitUntil allows about 30 s after the response: too late to send safely, a person answers.
+  if (Date.now() - t0 > SEND_DEADLINE_MS) {
+    await alert('warn', ': la respuesta automática tardó demasiado', `\n\nBorrador: ${d.text}`, true);
+    return;
+  }
+  if ((await hit(db, `social-auto:${ev.convId}`, HOUR_MS)) > AUTO_PER_CONV_HOUR || (await hit(db, 'social-auto', HOUR_MS)) > AUTO_PER_HOUR) {
+    await db.prepare("UPDATE conversations SET mode = 'waiting' WHERE id = ? AND mode = 'bot'").bind(ev.convId).run();
+    await alert('warn', ': demasiadas respuestas automáticas, pasa al equipo', `\n\nBorrador: ${d.text}`, true);
+    return;
+  }
+
+  const out = ev.channel === 'instagram' || ev.channel === 'messenger' ? fitDm(d.text) : d.text.slice(0, MAX_OUT_COMMENT);
+  const sent = await deliver(env, ev.convId, ev.channel, out, 'assistant', {
+    provider: d.meta.model ?? (d.kind === 'fixed' ? 'fija' : 'segura'),
+    handoff: needsTeam,
   });
+  if (!sent.ok) {
+    await db
+      .prepare("UPDATE conversations SET draft_meta = json_set(COALESCE(draft_meta, '{}'), '$.sendError', ?1) WHERE id = ?2")
+      .bind(sent.error, ev.convId)
+      .run();
+    await alert('warn', ': no se pudo enviar la respuesta automática', `\n\nError: ${sent.error}\nBorrador: ${d.text}`, true);
+    return;
+  }
+  await db
+    .prepare(
+      `UPDATE conversations SET draft = NULL,
+         draft_meta = json_set(COALESCE(draft_meta, '{}'), '$.sentAt', ?1),
+         mode = CASE WHEN ?2 = 1 AND mode = 'bot' THEN 'waiting' ELSE mode END,
+         unread = CASE WHEN ?2 = 1 THEN unread ELSE 0 END
+       WHERE id = ?3`,
+    )
+    .bind(Date.now(), needsTeam ? 1 : 0, ev.convId)
+    .run();
+  await alert(needsTeam ? 'warn' : 'info', needsTeam ? why : ' · respondido', `\n\nRespuesta enviada: ${out}`, needsTeam);
 }
 
-// Sender name and post caption, best effort (phase 1 only reads from Meta).
+// ─── Sending ────────────────────────────────────────────────────────────────
+
+export async function autoReplyOn(db: D1Database): Promise<boolean> {
+  const r = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(AUTO_KEY).first<{ value: string }>();
+  return r?.value === 'on';
+}
+
+export async function setAutoReply(db: D1Database, on: boolean): Promise<void> {
+  await db
+    .prepare('INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2')
+    .bind(AUTO_KEY, on ? 'on' : 'off')
+    .run();
+}
+
+const norm = (t: string) => t.replace(/\s+/g, ' ').trim();
+
+async function isOwnEcho(db: D1Database, convId: string, text: string, now: number): Promise<boolean> {
+  const rows =
+    (
+      await db
+        .prepare("SELECT content FROM messages WHERE session_id = ? AND role IN ('assistant', 'agent') AND id LIKE 'out:%' AND created_at > ? ORDER BY created_at DESC LIMIT 10")
+        .bind(convId, now - OWN_ECHO_MS)
+        .all<{ content: string }>()
+    ).results ?? [];
+  const t = norm(text);
+  return rows.some((r) => norm(r.content) === t);
+}
+
+type SendResult = { ok: true; id: string } | { ok: false; error: string };
+
+// Stores the reply, then sends it. The row goes in first so that the echo, which can arrive
+// before Meta's answer, is recognised as ours (isOwnEcho); it is removed if the send fails.
+async function deliver(
+  env: SocialEnv,
+  convId: string,
+  channel: Channel,
+  text: string,
+  role: 'assistant' | 'agent',
+  extra: { provider?: string; handoff?: boolean },
+): Promise<SendResult> {
+  const db = env.DB!;
+  const rowId = `out:${crypto.randomUUID()}`;
+  const now = Date.now();
+  await db
+    .prepare('INSERT INTO messages (id, session_id, role, content, created_at, provider, handoff) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind(rowId, convId, role, text, now, extra.provider ?? null, extra.handoff ? 1 : 0)
+    .run();
+  const r = await sendToMeta(env, convId, channel, text);
+  if (!r.ok) {
+    // Timed out: Meta may have sent it, so the row stays (its echo must still be recognised as ours).
+    if (r.error === 'meta_unreachable') {
+      await db.prepare("UPDATE messages SET provider = COALESCE(provider, '') || ' (sin confirmar)' WHERE id = ?").bind(rowId).run();
+    } else {
+      await db.prepare('DELETE FROM messages WHERE id = ?').bind(rowId).run();
+    }
+    return r;
+  }
+  await db.prepare('UPDATE conversations SET msg_count = msg_count + 1, updated_at = ?1 WHERE id = ?2').bind(now, convId).run();
+  return r;
+}
+
+// DM: POST /{page}/messages (Instagram too, with the IGSID). Comment: a reply in its thread,
+// under the top comment (conversation id = <prefix>_<top comment id>).
+const bytes = (t: string) => new TextEncoder().encode(t).length;
+
+// Model drafts are capped in characters (cleanText); Instagram counts bytes. Cut at a word.
+function fitDm(t: string): string {
+  if (bytes(t) <= MAX_OUT_DM) return t;
+  let s = t;
+  while (s && bytes(s + '…') > MAX_OUT_DM) s = s.slice(0, Math.floor(s.length * 0.9)).replace(/\s+\S*$/, '');
+  return s + '…';
+}
+
+async function sendToMeta(env: SocialEnv, convId: string, channel: Channel, text: string): Promise<SendResult> {
+  const t = env.META_PAGE_TOKEN;
+  if (!t || !env.FB_PAGE_ID) return { ok: false, error: 'not_configured' };
+  const target = convId.slice(convId.indexOf('_') + 1);
+  if (!/^[0-9_]{1,60}$/.test(target)) return { ok: false, error: 'bad_target' };
+  const dm = channel === 'instagram' || channel === 'messenger';
+  const path = dm ? `${env.FB_PAGE_ID}/messages` : channel === 'ig_comment' ? `${target}/replies` : `${target}/comments`;
+  const body = dm ? { recipient: { id: target }, messaging_type: 'RESPONSE', message: { text } } : { message: text };
+  try {
+    const r = await fetch(`${GRAPH}/${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${t}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(7000),
+    });
+    const j = (await r.json().catch(() => ({}))) as { message_id?: string; id?: string; error?: { code?: number; error_subcode?: number; message?: string } };
+    if (!r.ok || j.error) {
+      const e = j.error ?? {};
+      console.error(`social send ${channel} http ${r.status} code ${e.code ?? '-'}/${e.error_subcode ?? '-'}: ${String(e.message ?? '').slice(0, 200)}`);
+      return { ok: false, error: `meta_${e.code ?? r.status}${e.error_subcode ? '_' + e.error_subcode : ''}` };
+    }
+    return { ok: true, id: String(j.message_id ?? j.id ?? '') };
+  } catch (e) {
+    console.error(`social send ${channel} failed:`, (e as Error)?.message);
+    return { ok: false, error: 'meta_unreachable' };
+  }
+}
+
+// The team answers from the CRM: sent through Meta like the app would, and the team takes over.
+export async function teamReply(env: SocialEnv, convId: string, channel: Channel, text: string): Promise<SendResult> {
+  const dm = channel === 'instagram' || channel === 'messenger';
+  if (dm ? bytes(text) > MAX_OUT_DM : text.length > MAX_OUT_COMMENT) return { ok: false, error: 'too_long' };
+  const r = await deliver(env, convId, channel, text, 'agent', {});
+  if (!r.ok) return r;
+  const now = Date.now();
+  await env
+    .DB!.prepare(
+      `UPDATE conversations SET mode = 'human', status = 'open', last_agent_at = ?1, updated_at = ?1, unread = 0,
+         draft = NULL, draft_kind = NULL WHERE id = ?2`,
+    )
+    .bind(now, convId)
+    .run();
+  return r;
+}
+
+// Sender name and post caption, best effort.
 async function enrich(env: SocialEnv, ev: SocialEvent, info: SocialInfo): Promise<void> {
   const t = env.META_PAGE_TOKEN;
   if (!t) return;
@@ -339,7 +540,7 @@ export async function draftFor(env: SocialEnv, convId: string): Promise<Draft | 
   const rows = (
     (
       await db
-        .prepare("SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user', 'agent') ORDER BY created_at DESC LIMIT 10")
+        .prepare("SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user', 'agent', 'assistant') ORDER BY created_at DESC, rowid DESC LIMIT 10")
         .bind(convId)
         .all<{ role: string; content: string }>()
     ).results ?? []
@@ -431,7 +632,7 @@ export function productOf(text: string): Product | null {
   return null;
 }
 
-const SOCIAL_CORE = `You write replies to Instagram and Facebook messages and comments for Yammbo (@yammbo.llc). A person on the team reviews them.
+const SOCIAL_CORE = `You write replies to Instagram and Facebook messages and comments for Yammbo (@yammbo.llc). They are sent as written, so be exact.
 
 Yammbo is a family of independent products for small businesses; each one has its own account and plan:
 - Yammbo POS: the register for restaurants and stores (sales, card and cash, tables, kitchen, shifts, inventory, online orders). Android app for tablets and phones, plus a web dashboard at pos.yammbo.com

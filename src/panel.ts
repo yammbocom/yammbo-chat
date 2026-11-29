@@ -19,6 +19,7 @@
 //   GET  /panel/api/presence   POST /panel/api/presence/:id/message
 //   GET|POST /panel/api/triggers   POST|DELETE /panel/api/triggers/:id
 //   GET  /panel/api/gaps   POST /panel/api/gaps/draft
+//   GET|POST /panel/api/social   {autoreply}: Instagram / Facebook automatic replies on or off
 //
 // Every query uses bound parameters. Every /panel/api route except login needs a
 // valid session (401) and every POST/DELETE needs the x-requested-with: panel header
@@ -27,6 +28,7 @@
 import { escapeHtml, sendTelegram, type NotifyEnv } from './notify';
 import { PRODUCT_NAMES } from './page';
 import { isStrongId } from './inbox';
+import { autoReplyOn, setAutoReply } from './social';
 import { isValidId, type StoreEnv } from './store';
 import { hit, isRateLimited } from './limit';
 import { b64urlDecode, b64urlEncode, getVapidKeys, type PushEnv } from './push';
@@ -531,11 +533,11 @@ async function conversationDetail(env: PanelEnv, id: string, url: URL): Promise<
       mode: conv.mode,
       status: conv.status,
       // Short ids cannot be answered live (the widget only polls strong ids).
-      legacy: !isStrongId(id),
+      legacy: !isStrongId(id) && !conv.channel,
       unread: conv.unread,
       lastAgentAt: conv.last_agent_at ?? null,
       csat: { requested: conv.csat_requested === 1, score: conv.csat ?? null, comment: conv.csat_comment ?? null, at: conv.csat_at ?? null },
-      // Instagram / Facebook (social.ts). Phase 1: answered from the Meta apps, never from here.
+      // Instagram / Facebook (social.ts). draft.meta.sentAt = the assistant already sent it.
       channel: conv.channel ?? null,
       social: socialSummary(conv.social),
       draft: conv.channel
@@ -810,6 +812,15 @@ export async function handlePanel(request: Request, env: PanelEnv, url: URL, ctx
 
     if (method === 'GET' && path === '/panel/api/stats') return await stats(env, url);
     if (method === 'GET' && path === '/panel/api/conversations') return await listConversations(env, url);
+    // Instagram / Facebook automatic replies: the global switch.
+    if (path === '/panel/api/social' && (method === 'GET' || method === 'POST')) {
+      if (method === 'POST') {
+        const b = await readJson(request);
+        if (typeof b.autoreply !== 'boolean') return jsonResponse({ error: 'invalid_autoreply' }, 400);
+        await setAutoReply(env.DB, b.autoreply);
+      }
+      return jsonResponse({ autoreply: await autoReplyOn(env.DB) });
+    }
     if (path.startsWith('/panel/api/conversations/')) {
       // /conversations/:id[/:sub[/:arg]]
       const parts = path.slice('/panel/api/conversations/'.length).split('/');
