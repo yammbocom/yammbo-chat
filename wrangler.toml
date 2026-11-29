@@ -13,9 +13,10 @@ tail_consumers = [{ service = "yammbo-tail" }]
 # which the current API token doesn't have scope for. Setting up the
 # custom domain via /accounts/.../workers/domains works fine.
 
-# Re-sync Vectorize with the bundled KB when it changed (see scheduled() in src/index.ts).
+# Re-sync Vectorize with the bundled KB when it changed, and answer pending Instagram / Facebook
+# messages (see scheduled() in src/index.ts).
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["* * * * *"] # every minute: social replies (runPending); the rest runs on minutes divisible by 15
 
 # Fonts served at /fonts/*.woff2 and the panel PWA icons (src/panel-icons/*.png)
 # are imported as ArrayBuffers.

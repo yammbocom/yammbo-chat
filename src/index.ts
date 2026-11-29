@@ -43,7 +43,7 @@ import { acceptProactive, heartbeat, leave, purgeLive, type PresenceBody } from 
 import { listPublicTriggers, recordTriggerEvent } from './triggers';
 import { isRateLimited } from './limit';
 import { handlePanel, type PanelEnv } from './panel';
-import { isSocialId, receiveWebhook, verifySubscription, type SocialEnv } from './social';
+import { isSocialId, receiveWebhook, runPending, verifySubscription, type SocialEnv } from './social';
 import { PRODUCT_NAMES, sanitizePage, type PageContext } from './page';
 import {
   isValidId,
@@ -814,11 +814,17 @@ export default {
   // Cron (every 15 min): stale presence, retention purge once a day, then the KB reindex check.
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     // Once a day: only the 03:00 UTC tick (minute < 15) runs the purge.
+    // The cron runs every minute (Instagram / Facebook replies wait ~1 min for the rest of a burst);
+    // the older jobs keep their 15-minute rhythm.
     const at = new Date(controller.scheduledTime);
-    if (at.getUTCHours() === 3 && at.getUTCMinutes() < 15) await purgeOld(env, controller.scheduledTime);
-    // Every tick: presence rows older than 15 minutes (and the team messages that went with them).
-    await purgeLive(env, controller.scheduledTime);
-    await reindexIfChanged(env);
+    const social = runPending(env, controller.scheduledTime).catch((e) => console.error('social cron failed:', (e as Error)?.message ?? e));
+    if (at.getUTCMinutes() % 15 === 0) {
+      if (at.getUTCHours() === 3 && at.getUTCMinutes() === 0) await purgeOld(env, controller.scheduledTime);
+      // Presence rows older than 15 minutes (and the team messages that went with them).
+      await purgeLive(env, controller.scheduledTime);
+      await reindexIfChanged(env);
+    }
+    await social;
   },
 };
 

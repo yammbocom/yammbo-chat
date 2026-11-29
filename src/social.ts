@@ -57,7 +57,6 @@ const AUTO_PER_HOUR = 120;
 const OWN_ECHO_MS = 15 * 60_000;
 const MAX_OUT_DM = 1000; // Instagram's DM limit, in UTF-8 BYTES (Messenger allows 2000 characters)
 const MAX_OUT_COMMENT = 2000;
-const SEND_DEADLINE_MS = 21_000;
 
 export const CHANNEL_LABEL: Record<Channel, string> = {
   instagram: 'Instagram DM',
@@ -237,7 +236,6 @@ interface SocialInfo {
 async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
   const db = env.DB!;
   const now = Date.now();
-  const t0 = now;
   const existing = await db
     .prepare('SELECT social, lang, product, mode FROM conversations WHERE id = ?')
     .bind(ev.convId)
@@ -286,79 +284,178 @@ async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
   if ((res[0].meta?.changes ?? 0) === 0) return; // Meta retry of an event we already have
   if (ev.fromTeam) return;
 
-  // Only a photo, audio, sticker or story reaction: a person looks at it (no draft, no model call).
+  // Only a photo, audio, sticker or story reaction: no reply of its own.
   const attachment = /^\[[^\]]*\]$/.test(ev.text);
-  const d = env.SOCIAL_DRAFTS === 'on' && !attachment ? await draftFor(env, ev.convId) : null;
-  const who = info.username ? `@${info.username}` : info.name || 'Alguien';
-  const label = CHANNEL_LABEL[ev.channel];
-  const alert = (level: 'info' | 'warn', title: string, extra: string, push: boolean) =>
-    crmAlert(env, {
-      level,
-      title: `${label}: ${who}${title}`,
-      body: `«${ev.text.slice(0, 500)}»${extra}`,
-      link: `/chat/c/${ev.convId}`,
-      key: `chat:${ev.convId}`,
-      push,
-    });
-  const needsTeam = !!d && (d.kind !== 'llm' || d.meta.flags.includes('handoff'));
-  const why = d?.meta.intent ? ' pregunta por precios o contratar' : needsTeam ? ' necesita al equipo' : '';
-
   const mode = existing?.mode ?? 'bot';
-  if (attachment) {
-    await alert('warn', ' envió un adjunto', '', true);
+  if (mode === 'bot' && env.SOCIAL_DRAFTS === 'on' && (await autoReplyOn(db))) {
+    // People send several messages in a row: wait for the rest. The cron (runPending) answers
+    // once nothing new arrived for WAIT_MS, everything in one reply. An attachment pushes the wait back.
+    const r = attachment
+      ? await db.prepare("UPDATE conversations SET draft_at = ?1 WHERE id = ?2 AND draft_kind = 'pending'").bind(now, ev.convId).run()
+      : await db.prepare("UPDATE conversations SET draft = NULL, draft_kind = 'pending', draft_at = ?1 WHERE id = ?2").bind(now, ev.convId).run();
+    if ((r.meta?.changes ?? 0) > 0) return;
+  }
+  // Drafts only (switch off, or the team is in charge), or an attachment with nothing to answer.
+  const d = env.SOCIAL_DRAFTS === 'on' && !attachment ? await draftFor(env, ev.convId) : null;
+  const needsTeam = !!d && draftNeedsTeam(d);
+  await alertTeam(env, ev.convId, ev.channel, info, ev.text, {
+    level: needsTeam || attachment ? 'warn' : 'info',
+    title: attachment ? ' envió un adjunto' : whyText(d),
+    extra: d ? `\n\nBorrador: ${d.text}` : '',
+    push: true,
+  });
+}
+
+const WAIT_MS = 55_000; // ~1 min of quiet (the cron runs every minute) before answering
+const STUCK_MS = 5 * 60_000; // a run that died mid-way is picked up again after this
+
+const draftNeedsTeam = (d: Draft) => d.kind !== 'llm' || d.meta.flags.includes('handoff') || !!d.meta.intent;
+const whyText = (d: Draft | null) => (d?.meta.intent ? ' pregunta por precios o contratar' : d && draftNeedsTeam(d) ? ' necesita al equipo' : '');
+
+async function alertTeam(
+  env: SocialEnv,
+  convId: string,
+  channel: Channel,
+  info: SocialInfo | null,
+  said: string,
+  a: { level: 'info' | 'warn'; title: string; extra: string; push: boolean },
+): Promise<void> {
+  const who = info?.username ? `@${info.username}` : info?.name || 'Alguien';
+  await crmAlert(env, {
+    level: a.level,
+    title: `${CHANNEL_LABEL[channel]}: ${who}${a.title}`,
+    body: `«${said.slice(0, 500)}»${a.extra}`,
+    link: `/chat/c/${convId}`,
+    key: `chat:${convId}`,
+    push: a.push,
+  });
+}
+
+// Cron, every minute: answers the conversations that have been quiet for WAIT_MS.
+export async function runPending(env: SocialEnv, now = Date.now()): Promise<void> {
+  if (!env.DB || env.SOCIAL_DRAFTS !== 'on') return;
+  const due =
+    (
+      await env.DB.prepare(
+        `SELECT id FROM conversations WHERE channel IS NOT NULL
+           AND ((draft_kind = 'pending' AND draft_at <= ?1) OR (draft_kind = 'working' AND draft_at <= ?2))
+         ORDER BY draft_at LIMIT 20`,
+      )
+        .bind(now - WAIT_MS, now - STUCK_MS)
+        .all<{ id: string }>()
+    ).results ?? [];
+  if (!due.length) return;
+  const on = await autoReplyOn(env.DB);
+  for (let i = 0; i < due.length; i += 4) {
+    const runs = await Promise.allSettled(due.slice(i, i + 4).map((r) => answerPending(env, r.id, on, now)));
+    for (const r of runs) if (r.status === 'rejected') console.error('social pending failed:', (r.reason as Error)?.message ?? r.reason);
+  }
+}
+
+async function answerPending(env: SocialEnv, convId: string, on: boolean, now: number): Promise<void> {
+  const db = env.DB!;
+  // Claim it: two overlapping cron runs never answer the same conversation.
+  const conv = await db
+    .prepare(
+      `UPDATE conversations SET draft_kind = 'working', draft_at = ?1
+       WHERE id = ?2 AND ((draft_kind = 'pending' AND draft_at <= ?3) OR (draft_kind = 'working' AND draft_at <= ?4))
+       RETURNING channel, mode, social`,
+    )
+    .bind(Date.now(), convId, now - WAIT_MS, now - STUCK_MS)
+    .first<{ channel: Channel; mode: string; social: string | null }>();
+  if (!conv) return;
+  const info = conv.social ? safeJson<SocialInfo>(conv.social) : null;
+  const block = await newUserMessages(db, convId);
+  const lastAt = block.length ? block[block.length - 1].created_at : 0;
+  const said = block.map((m) => m.content).join(' / ');
+
+  const d = await draftFor(env, convId, true);
+  if (!d) {
+    // Our reply is already the newest row: a message that arrived while a reply was being sent
+    // (or a run that died after sending). Nobody answers it automatically: tell the team.
+    await db.prepare("UPDATE conversations SET draft_kind = NULL, unread = unread + 1 WHERE id = ? AND draft_kind = 'working'").bind(convId).run();
+    const last = await db
+      .prepare("SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .bind(convId)
+      .first<{ content: string }>();
+    await alertTeam(env, convId, conv.channel, info, last?.content ?? '', { level: 'warn', title: ': mensaje sin respuesta automática, revísalo', extra: '', push: true });
     return;
   }
-  if (!d || mode !== 'bot' || !(await autoReplyOn(db))) {
-    await alert(needsTeam ? 'warn' : 'info', why, d ? `\n\nBorrador: ${d.text}` : '', true);
-    return;
-  }
-  // A newer message of the same person arrived meanwhile: its own run answers everything.
-  const latest = await db
-    .prepare("SELECT id FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC, rowid DESC LIMIT 1")
-    .bind(ev.convId)
-    .first<{ id: string }>();
-  if (latest && latest.id !== ev.msgId) return;
-  // The team may have taken over while the draft was written (app echo or "Tomar" in the CRM).
-  const now2 = await db.prepare('SELECT mode FROM conversations WHERE id = ?').bind(ev.convId).first<{ mode: string }>();
-  if (now2?.mode !== 'bot') {
-    await alert(needsTeam ? 'warn' : 'info', why, `\n\nBorrador: ${d.text}`, true);
-    return;
-  }
-  // waitUntil allows about 30 s after the response: too late to send safely, a person answers.
-  if (Date.now() - t0 > SEND_DEADLINE_MS) {
-    await alert('warn', ': la respuesta automática tardó demasiado', `\n\nBorrador: ${d.text}`, true);
-    return;
-  }
-  if ((await hit(db, `social-auto:${ev.convId}`, HOUR_MS)) > AUTO_PER_CONV_HOUR || (await hit(db, 'social-auto', HOUR_MS)) > AUTO_PER_HOUR) {
-    await db.prepare("UPDATE conversations SET mode = 'waiting' WHERE id = ? AND mode = 'bot'").bind(ev.convId).run();
-    await alert('warn', ': demasiadas respuestas automáticas, pasa al equipo', `\n\nBorrador: ${d.text}`, true);
-    return;
+  const needsTeam = draftNeedsTeam(d);
+  // Leaves 'working' (keeps 'pending' if a new message arrived meanwhile).
+  const settle = () => db.prepare("UPDATE conversations SET draft_kind = ?1, draft_at = ?2 WHERE id = ?3 AND draft_kind = 'working'").bind(d.kind, Date.now(), convId).run();
+  const draftOnly = async (title: string) => {
+    await settle();
+    await alertTeam(env, convId, conv.channel, info, said, { level: 'warn', title, extra: `\n\nBorrador: ${d.text}`, push: true });
+  };
+  // They wrote again while the reply was written: wait for the rest and answer all of it.
+  if (await repend(db, convId, lastAt)) return;
+  const mode = (await db.prepare('SELECT mode FROM conversations WHERE id = ?').bind(convId).first<{ mode: string }>())?.mode;
+  if (!on || mode !== 'bot') return draftOnly(whyText(d));
+  if ((await hit(db, `social-auto:${convId}`, HOUR_MS)) > AUTO_PER_CONV_HOUR || (await hit(db, 'social-auto', HOUR_MS)) > AUTO_PER_HOUR) {
+    await db.prepare("UPDATE conversations SET mode = 'waiting' WHERE id = ? AND mode = 'bot'").bind(convId).run();
+    return draftOnly(': demasiadas respuestas automáticas, pasa al equipo');
   }
 
-  const out = ev.channel === 'instagram' || ev.channel === 'messenger' ? fitDm(d.text) : d.text.slice(0, MAX_OUT_COMMENT);
-  const sent = await deliver(env, ev.convId, ev.channel, out, 'assistant', {
+  const out = conv.channel === 'instagram' || conv.channel === 'messenger' ? fitDm(d.text) : d.text.slice(0, MAX_OUT_COMMENT);
+  const sent = await deliver(env, convId, conv.channel, out, 'assistant', {
     provider: d.meta.model ?? (d.kind === 'fixed' ? 'fija' : 'segura'),
     handoff: needsTeam,
   });
   if (!sent.ok) {
     await db
       .prepare("UPDATE conversations SET draft_meta = json_set(COALESCE(draft_meta, '{}'), '$.sendError', ?1) WHERE id = ?2")
-      .bind(sent.error, ev.convId)
+      .bind(sent.error, convId)
       .run();
-    await alert('warn', ': no se pudo enviar la respuesta automática', `\n\nError: ${sent.error}\nBorrador: ${d.text}`, true);
-    return;
+    return draftOnly(`: no se pudo enviar la respuesta automática (${sent.error})`);
   }
   await db
     .prepare(
       `UPDATE conversations SET draft = NULL,
+         draft_kind = CASE WHEN draft_kind = 'working' THEN ?4 ELSE draft_kind END,
          draft_meta = json_set(COALESCE(draft_meta, '{}'), '$.sentAt', ?1),
          mode = CASE WHEN ?2 = 1 AND mode = 'bot' THEN 'waiting' ELSE mode END,
          unread = CASE WHEN ?2 = 1 THEN unread ELSE 0 END
        WHERE id = ?3`,
     )
-    .bind(Date.now(), needsTeam ? 1 : 0, ev.convId)
+    .bind(Date.now(), needsTeam ? 1 : 0, convId, d.kind)
     .run();
-  await alert(needsTeam ? 'warn' : 'info', needsTeam ? why : ' · respondido', `\n\nRespuesta enviada: ${out}`, needsTeam);
+  await repend(db, convId, lastAt);
+  await alertTeam(env, convId, conv.channel, info, said, {
+    level: needsTeam ? 'warn' : 'info',
+    title: needsTeam ? whyText(d) : ' · respondido',
+    extra: `\n\nRespuesta enviada: ${out}`,
+    push: needsTeam,
+  });
+}
+
+// Their messages after our (or the team's) last reply, oldest first.
+async function newUserMessages(db: D1Database, convId: string): Promise<Array<{ content: string; created_at: number }>> {
+  const rows =
+    (
+      await db
+        .prepare("SELECT role, content, created_at FROM messages WHERE session_id = ? AND role IN ('user', 'agent', 'assistant') ORDER BY created_at DESC, rowid DESC LIMIT 12")
+        .bind(convId)
+        .all<{ role: string; content: string; created_at: number }>()
+    ).results ?? [];
+  const out: Array<{ content: string; created_at: number }> = [];
+  for (const r of rows) {
+    if (r.role !== 'user') break;
+    out.unshift(r);
+  }
+  return out;
+}
+
+// A message newer than `after` arrived: back to 'pending' (the next tick answers). True if so.
+async function repend(db: D1Database, convId: string, after: number): Promise<boolean> {
+  const r = await db
+    .prepare(
+      `UPDATE conversations SET draft_kind = 'pending', draft_at = ?1, draft = NULL
+       WHERE id = ?2 AND mode = 'bot' AND EXISTS (SELECT 1 FROM messages WHERE session_id = ?2 AND role = 'user' AND created_at > ?3)`,
+    )
+    .bind(Date.now(), convId, after)
+    .run();
+  return (r.meta?.changes ?? 0) > 0;
 }
 
 // ─── Sending ────────────────────────────────────────────────────────────────
@@ -529,7 +626,8 @@ export interface Draft {
 
 // Writes the draft for the latest message of a social conversation into conversations.draft.
 // Also used by the panel's "suggest a reply" button. Returns null when there is nothing to answer.
-export async function draftFor(env: SocialEnv, convId: string): Promise<Draft | null> {
+// keepState: called by answerPending, which owns the 'working' marker until it settles the result.
+export async function draftFor(env: SocialEnv, convId: string, keepState = false): Promise<Draft | null> {
   const db = env.DB!;
   const t0 = Date.now();
   const conv = await db
@@ -540,7 +638,7 @@ export async function draftFor(env: SocialEnv, convId: string): Promise<Draft | 
   const rows = (
     (
       await db
-        .prepare("SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user', 'agent', 'assistant') ORDER BY created_at DESC, rowid DESC LIMIT 10")
+        .prepare("SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user', 'agent', 'assistant') ORDER BY created_at DESC, rowid DESC LIMIT 14")
         .bind(convId)
         .all<{ role: string; content: string }>()
     ).results ?? []
@@ -554,20 +652,29 @@ export async function draftFor(env: SocialEnv, convId: string): Promise<Draft | 
   const lang = languageOf(rows.filter((r) => r.role === 'user').map((r) => r.content), fallback);
   const product = conv.product && Object.prototype.hasOwnProperty.call(PRODUCT_NAMES, conv.product) ? (conv.product as Product) : null;
 
+  // Everything they wrote since our last reply is answered together.
+  let firstNew = rows.length - 1;
+  while (firstNew > 0 && rows[firstNew - 1].role === 'user') firstNew--;
+  const burst = rows.slice(firstNew).map((r) => r.content).join('\n');
+
   let d: Draft;
-  const intent = intentOf(last.content);
-  if (intent) {
+  const intent = intentOf(burst);
+  // Price / buy / trial alone: the fixed answer. Mixed with other questions: the model answers
+  // the rest and says the team sends prices (the output filter still stops any amount or trial).
+  if (intent && burst.split(/\s+/).filter(Boolean).length <= 10) {
     d = { kind: 'fixed', text: FIXED[comment ? 'comment' : 'dm'][lang], meta: { lang, intent, flags: ['lead'], ms: 0 } };
   } else if ((await hit(db, 'social-drafts', HOUR_MS)) > DRAFTS_PER_HOUR) {
     d = { kind: 'failed', text: SAFE[comment ? 'comment' : 'dm'][lang], meta: { lang, flags: ['rate_limited'], ms: 0 } };
   } else {
-    d = await llmDraft(env, { rows, lang, comment, product, caption: info?.caption, channel: conv.channel });
+    d = await llmDraft(env, { rows, firstNew, lang, comment, product, caption: info?.caption, channel: conv.channel, intent });
   }
   d.meta.ms = Date.now() - t0;
-  await db
-    .prepare('UPDATE conversations SET draft = ?1, draft_kind = ?2, draft_at = ?3, draft_meta = ?4 WHERE id = ?5')
-    .bind(d.text, d.kind, Date.now(), JSON.stringify(d.meta), convId)
-    .run();
+  await (keepState
+    ? db.prepare('UPDATE conversations SET draft = ?1, draft_meta = ?2 WHERE id = ?3').bind(d.text, JSON.stringify(d.meta), convId)
+    : db
+        .prepare('UPDATE conversations SET draft = ?1, draft_kind = ?2, draft_at = ?3, draft_meta = ?4 WHERE id = ?5')
+        .bind(d.text, d.kind, Date.now(), JSON.stringify(d.meta), convId)
+  ).run();
   return d;
 }
 
@@ -594,7 +701,7 @@ const SAFE: Record<'dm' | 'comment', Record<Lang, string>> = {
 
 // Price, free trial, wanting to buy: fixed answer + lead, never the model.
 const INTENTS: Array<[NonNullable<DraftMeta['intent']>, RegExp]> = [
-  ['price', /\b(precios?|cu[aá]nto\s+(cuesta|cuestan|vale|valen|sale|salen|cobran?|es)|costos?|cuesta|cuestan|tarifas?|mensualidad|planes|cotizaci[oó]n|prices?|pricing|how\s+much|costs?|fees?|quote)\b/i],
+  ['price', /\b(precios?|presios?|precio?s|cu[aá]nto\s+(cuesta|cuestan|vale|valen|sale|salen|cobran?|es)|[ck]u[aá]nto\s+(questa|kuesta|cuesta|bale|vale|sale|cobran?)|costos?|cuesta|cuestan|questa|kuesta|tarifas?|mensualidad|planes|cotizaci[oó]n|prices?|pricing|how\s+much|howmuch|costs?|fees?|quote)\b/i],
   ['trial', /\b(gratis|gratuit[oa]s?|prueba|probarlo|free|trial|demo)\b/i],
   ['buy', /\b(contratar|contrato|comprar|compro|adquirir|suscribirme|suscripci[oó]n|lo\s+quiero|quiero\s+(uno|una|el|la|empezar)|sign\s+me\s+up|buy|purchase|subscribe|subscription|hire|get\s+started)\b/i],
 ];
@@ -650,14 +757,30 @@ Rules:
 - Account problems, refunds or anything about their data: point to support@yammbo.com.
 - No hashtags, no markdown, at most one emoji, no buzzwords. Links: only *.yammbo.com addresses.
 - Rude or spam comments: one calm, short sentence, no arguing.
-- Thanks or emojis only: a short thank-you.`;
+- Thanks or emojis only: a short thank-you.
+- People write fast: typos, missing accents, slang and abbreviations (q, xq, pq, tmb, k, info, pls), voice-typing mistakes, Spanglish. Work out what they most likely mean ("kuanto questa el pos" = how much is the POS; "ase paginas" = do you make websites) and answer that. Never correct or mention their spelling.
+- If a message can reasonably mean two different things, or you cannot tell which product they mean, ask ONE short question to confirm instead of guessing (for example "¿Te refieres a la caja Yammbo POS o a la tienda en línea Yammbo Store?"). If it is unreadable, ask them kindly to tell you a bit more.
+- They may send several messages in a row: read them all and answer everything in ONE reply. Do not greet again if Yammbo already greeted them.`;
 
 async function llmDraft(
   env: SocialEnv,
-  x: { rows: Array<{ role: string; content: string }>; lang: Lang; comment: boolean; product: Product | null; caption?: string; channel: Channel },
+  x: {
+    rows: Array<{ role: string; content: string }>;
+    firstNew: number;
+    lang: Lang;
+    comment: boolean;
+    product: Product | null;
+    caption?: string;
+    channel: Channel;
+    intent?: DraftMeta['intent'];
+  },
 ): Promise<Draft> {
-  const last = x.rows[x.rows.length - 1].content;
-  const flags: string[] = [];
+  const last = x.rows
+    .slice(x.firstNew)
+    .map((r) => r.content)
+    .join(' ')
+    .slice(0, 1500);
+  const flags: string[] = x.intent ? ['lead'] : [];
   let chunks: KbChunk[] = [];
   try {
     chunks = await retrieve(env, x.product ? `${PRODUCT_NAMES[x.product]} ${last}` : last, x.lang, 4);
@@ -668,9 +791,15 @@ async function llmDraft(
   const where = x.comment
     ? `This is a public COMMENT on our ${x.channel === 'ig_comment' ? 'Instagram' : 'Facebook'} post${x.product ? ` about ${PRODUCT_NAMES[x.product]}` : ''}.${x.caption ? `\nPost caption: ${x.caption.slice(0, 400)}` : ''}`
     : `This is a private ${x.channel === 'instagram' ? 'Instagram' : 'Messenger'} DM.`;
-  const system = `${SOCIAL_CORE}\n\n${where}${buildKbSectionFromChunks(chunks)}\n\nLANGUAGE: reply ONLY in ${x.lang === 'en' ? 'English' : 'Spanish'}.`;
-  const transcript = x.rows.map((r) => `${r.role === 'user' ? 'Them' : 'Yammbo'}: ${r.content.slice(0, 800)}`).join('\n');
-  const user = `${transcript}\n\nWrite Yammbo's reply to their latest message.`;
+  const priceNote = x.intent
+    ? `\n\nThey also asked about price, buying or a trial: do not answer that part; say someone from the team will ${x.comment ? 'share the details by DM (invite them to send one)' : 'message them here today with prices and plans'}. Answer the rest.`
+    : '';
+  const system = `${SOCIAL_CORE}\n\n${where}${priceNote}${buildKbSectionFromChunks(chunks)}\n\nLANGUAGE: reply ONLY in ${x.lang === 'en' ? 'English' : 'Spanish'}.`;
+  const line = (r: { role: string; content: string }) => `${r.role === 'user' ? 'Them' : 'Yammbo'}: ${r.content.slice(0, 800)}`;
+  const before = x.rows.slice(0, x.firstNew).map(line).join('\n');
+  const fresh = x.rows.slice(x.firstNew).map(line).join('\n');
+  const user = `${before ? `Earlier in the conversation:\n${before}\n\n` : ''}Their new messages (answer ALL of them in ONE reply):\n${fresh}\n\nWrite Yammbo's reply.`;
+  const fallbackText = (x.intent ? FIXED : SAFE)[x.comment ? 'comment' : 'dm'][x.lang];
 
   const key = env.GROQ_SOCIAL_API_KEY || env.GROQ_API_KEY;
   for (const model of [env.GROQ_MODEL, FALLBACK_MODEL]) {
@@ -684,13 +813,13 @@ async function llmDraft(
     if (bad.length) {
       return {
         kind: 'blocked',
-        text: SAFE[x.comment ? 'comment' : 'dm'][x.lang],
-        meta: { provider: 'groq', model, lang: x.lang, flags: [...flags, ...bad], rejected: out, ms: 0 },
+        text: fallbackText,
+        meta: { provider: 'groq', model, lang: x.lang, intent: x.intent, flags: [...flags, ...bad], rejected: out, ms: 0 },
       };
     }
-    return { kind: 'llm', text: out, meta: { provider: 'groq', model, lang: x.lang, flags, ms: 0 } };
+    return { kind: 'llm', text: out, meta: { provider: 'groq', model, lang: x.lang, intent: x.intent, flags, ms: 0 } };
   }
-  return { kind: 'failed', text: SAFE[x.comment ? 'comment' : 'dm'][x.lang], meta: { lang: x.lang, flags: [...flags, 'llm_failed'], ms: 0 } };
+  return { kind: 'failed', text: fallbackText, meta: { lang: x.lang, intent: x.intent, flags: [...flags, 'llm_failed'], ms: 0 } };
 }
 
 async function groq(key: string, model: string, system: string, user: string): Promise<string | null> {
