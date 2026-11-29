@@ -131,8 +131,12 @@ up in the CRM chat inbox. A reply is written for each message (`conversations.dr
 answer and every model answer passes an output filter. PHASE 2 (28-nov-2026): with the switch on
 (`settings.social_autoreply = 'on'`, `GET/POST /panel/api/social`, CRM > Chat > Ajustes) and the conversation
 in mode `bot`, the reply is sent through the Graph API with `META_PAGE_TOKEN` (DM, or public reply under the
-comment). Answers that need a person move the conversation to `waiting`; a reply from the team (CRM
-`postReply`, or the Instagram / Facebook app echo) moves it to `human`. Our own sends are recognised by text.
+comment). Answers that need a person alert the team (push) and the assistant keeps talking: after the fixed
+price answer a DM gets a second message asking about the business; only the rate caps move a conversation to
+`waiting`. A reply from the team (CRM `postReply`, or the Instagram / Facebook app echo) moves it to `human`.
+Our own sends are recognised by text. Comments: one conversation per post and person (`igcm_<post>_<person>`;
+the reply goes under the person's latest thread, `social.$.target`), and every public reply ends with the
+DM / link-in-bio sentence (`COMMENT_TAIL`).
 `SOCIAL_DRAFTS = "on"` in `wrangler.toml` turns drafts on. Needs migration `migrations/0006_social.sql` applied BEFORE deploying: the panel list and
 detail read the new columns.
 

@@ -52,7 +52,7 @@ const DRAFTS_PER_HOUR = 60;
 const HOUR_MS = 3600_000;
 const MAX_IN = 2000;
 const AUTO_KEY = 'social_autoreply'; // settings row: 'on' = send replies, anything else = drafts only
-const AUTO_PER_CONV_HOUR = 5; // a person (or another bot) cannot keep ours talking forever
+const AUTO_PER_CONV_HOUR = 8; // a person (or another bot) cannot keep ours talking forever
 const AUTO_PER_HOUR = 120;
 const OWN_ECHO_MS = 15 * 60_000;
 const MAX_OUT_DM = 1000; // Instagram's DM limit, in UTF-8 BYTES (Messenger allows 2000 characters)
@@ -125,6 +125,8 @@ export interface SocialEvent {
   at: number;
   postId?: string;
   commentId?: string;
+  threadId?: string; // comments: the top comment a reply goes under
+  parentId?: string; // comments: the comment this one answers, if any
 }
 
 // Conversation ids of this module. The public widget endpoints must never accept them
@@ -134,6 +136,8 @@ export function isSocialId(v: unknown): boolean {
 }
 
 const idPart = (s: string) => s.replace(/[^A-Za-z0-9_]/g, '').slice(0, 58);
+// <post>_<person>, short enough for the 64-character conversation ids (isValidId).
+const commentKey = (post: string, person: string) => `${post.replace(/[^A-Za-z0-9]/g, '').slice(0, 28)}_${person.replace(/[^A-Za-z0-9]/g, '').slice(0, 28)}`;
 
 export function normalise(env: SocialEnv, p: MetaPayload): SocialEvent[] {
   const out: SocialEvent[] = [];
@@ -175,7 +179,8 @@ export function normalise(env: SocialEnv, p: MetaPayload): SocialEvent[] {
         const media = (v.media ?? {}) as { id?: string };
         out.push({
           channel: 'ig_comment',
-          convId: `igcm_${idPart(parent || id)}`, // a reply joins the thread of its top comment
+          // One conversation per post and person: two comments of the same person get one answer.
+          convId: media.id ? `igcm_${commentKey(media.id, from.id)}` : `igcm_${idPart(parent || id)}`,
           msgId: `meta:${id}`,
           fromTeam: from.id === igId,
           personId: from.id,
@@ -184,6 +189,8 @@ export function normalise(env: SocialEnv, p: MetaPayload): SocialEvent[] {
           at: Date.now(),
           postId: media.id,
           commentId: id,
+          threadId: parent || id,
+          parentId: parent || undefined,
         });
       }
       if (!isIg && c.field === 'feed' && v.item === 'comment' && v.verb === 'add') {
@@ -192,9 +199,10 @@ export function normalise(env: SocialEnv, p: MetaPayload): SocialEvent[] {
         const text = String(v.message ?? '').trim();
         if (!id || !from.id || !text) continue;
         const parent = typeof v.parent_id === 'string' && v.parent_id !== v.post_id ? v.parent_id : '';
+        const post = typeof v.post_id === 'string' ? v.post_id.slice(v.post_id.lastIndexOf('_') + 1) : '';
         out.push({
           channel: 'fb_comment',
-          convId: `fbcm_${idPart(parent || id)}`,
+          convId: post ? `fbcm_${commentKey(post, from.id)}` : `fbcm_${idPart(parent || id)}`,
           msgId: `meta:${id}`,
           fromTeam: from.id === pageId,
           personId: from.id,
@@ -203,6 +211,8 @@ export function normalise(env: SocialEnv, p: MetaPayload): SocialEvent[] {
           at: typeof v.created_time === 'number' ? v.created_time * 1000 : Date.now(),
           postId: typeof v.post_id === 'string' ? v.post_id : undefined,
           commentId: id,
+          threadId: parent || id,
+          parentId: parent || undefined,
         });
       }
     }
@@ -231,11 +241,39 @@ interface SocialInfo {
   commentId?: string;
   permalink?: string;
   caption?: string;
+  target?: string; // comments: the top comment our reply goes under
 }
 
 async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
   const db = env.DB!;
   const now = Date.now();
+  const comment = ev.channel === 'ig_comment' || ev.channel === 'fb_comment';
+  if (comment && ev.fromTeam) {
+    // Our own reply coming back: its thread may belong to someone else's comment, so it is
+    // recognised by text in any comment conversation first.
+    const ours =
+      (
+        await db
+          .prepare(
+            "SELECT m.content FROM messages m JOIN conversations c ON c.id = m.session_id WHERE c.channel = ? AND m.id LIKE 'out:%' AND m.role IN ('assistant', 'agent') AND m.created_at > ? ORDER BY m.created_at DESC LIMIT 30",
+          )
+          .bind(ev.channel, now - OWN_ECHO_MS)
+          .all<{ content: string }>()
+      ).results ?? [];
+    if (ours.some((r) => norm(r.content) === norm(ev.text))) return;
+    // A comment the team wrote: it belongs to the conversation of the comment it answers.
+    // Our own top-level comments (no parent we know) are not conversations.
+    const owner = ev.parentId
+      ? await db.prepare('SELECT session_id FROM messages WHERE id = ?').bind(`meta:${ev.parentId}`).first<{ session_id: string }>()
+      : null;
+    const mine =
+      !owner && ev.parentId
+        ? await db.prepare("SELECT id AS session_id FROM conversations WHERE channel = ? AND json_extract(social, '$.lastOut') = ?").bind(ev.channel, ev.parentId).first<{ session_id: string }>()
+        : null;
+    const conv = owner ?? mine;
+    if (!conv) return;
+    ev.convId = conv.session_id;
+  }
   const existing = await db
     .prepare('SELECT social, lang, product, mode FROM conversations WHERE id = ?')
     .bind(ev.convId)
@@ -248,7 +286,7 @@ async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
   // Who wrote, and about which post: looked up once per conversation.
   let info: SocialInfo = existing?.social ? safeJson<SocialInfo>(existing.social) ?? { from: ev.personId } : { from: ev.personId };
   if (!existing) {
-    info = { from: ev.personId, name: ev.name, username: ev.username, postId: ev.postId, commentId: ev.commentId };
+    info = { from: ev.personId, name: ev.name, username: ev.username, postId: ev.postId, commentId: ev.commentId, target: ev.threadId };
     await enrich(env, ev, info);
   }
   const postLang = info.caption ? messageLanguage(info.caption) : null;
@@ -277,9 +315,11 @@ async function handleEvent(env: SocialEnv, ev: SocialEvent): Promise<void> {
            -- the team answered from the Instagram / Facebook app: it takes the conversation over
            mode = CASE WHEN ?5 = 1 THEN 'human' ELSE mode END,
            draft = CASE WHEN ?5 = 1 THEN NULL ELSE draft END,
-           draft_kind = CASE WHEN ?5 = 1 THEN NULL ELSE draft_kind END`,
+           draft_kind = CASE WHEN ?5 = 1 THEN NULL ELSE draft_kind END,
+           -- comments: our answer goes under the person's latest comment thread
+           social = CASE WHEN ?8 IS NOT NULL THEN json_set(COALESCE(social, '{}'), '$.target', ?8) ELSE social END`,
       )
-      .bind(ev.convId, now, product, postLang, team, ev.channel, JSON.stringify(info)),
+      .bind(ev.convId, now, product, postLang, team, ev.channel, JSON.stringify(info), comment && !ev.fromTeam ? ev.threadId ?? null : null),
   ]);
   if ((res[0].meta?.changes ?? 0) === 0) return; // Meta retry of an event we already have
   if (ev.fromTeam) return;
@@ -409,12 +449,16 @@ async function answerPending(env: SocialEnv, convId: string, on: boolean, now: n
       .run();
     return draftOnly(`: no se pudo enviar la respuesta automática (${sent.error})`);
   }
+  // Price asked by DM: the fixed answer, then a question about their business (see FOLLOW_UP).
+  if (d.meta.followUp) {
+    const f = await deliver(env, convId, conv.channel, fitDm(d.meta.followUp), 'assistant', { provider: 'fija' });
+    if (!f.ok) console.error('social follow-up failed:', f.error);
+  }
   await db
     .prepare(
       `UPDATE conversations SET draft = NULL,
          draft_kind = CASE WHEN draft_kind = 'working' THEN ?4 ELSE draft_kind END,
          draft_meta = json_set(COALESCE(draft_meta, '{}'), '$.sentAt', ?1),
-         mode = CASE WHEN ?2 = 1 AND mode = 'bot' THEN 'waiting' ELSE mode END,
          unread = CASE WHEN ?2 = 1 THEN unread ELSE 0 END
        WHERE id = ?3`,
     )
@@ -515,7 +559,14 @@ async function deliver(
     }
     return r;
   }
-  await db.prepare('UPDATE conversations SET msg_count = msg_count + 1, updated_at = ?1 WHERE id = ?2').bind(now, convId).run();
+  await db
+    .prepare(
+      `UPDATE conversations SET msg_count = msg_count + 1, updated_at = ?1,
+         social = CASE WHEN ?3 IS NOT NULL THEN json_set(COALESCE(social, '{}'), '$.lastOut', ?3) ELSE social END
+       WHERE id = ?2`,
+    )
+    .bind(now, convId, channel === 'ig_comment' || channel === 'fb_comment' ? r.id || null : null)
+    .run();
   return r;
 }
 
@@ -534,9 +585,14 @@ function fitDm(t: string): string {
 async function sendToMeta(env: SocialEnv, convId: string, channel: Channel, text: string): Promise<SendResult> {
   const t = env.META_PAGE_TOKEN;
   if (!t || !env.FB_PAGE_ID) return { ok: false, error: 'not_configured' };
-  const target = convId.slice(convId.indexOf('_') + 1);
-  if (!/^[0-9_]{1,60}$/.test(target)) return { ok: false, error: 'bad_target' };
   const dm = channel === 'instagram' || channel === 'messenger';
+  let target = convId.slice(convId.indexOf('_') + 1); // DM: the person; old comment ids: the top comment
+  if (!dm) {
+    const row = await env.DB!.prepare("SELECT json_extract(social, '$.target') AS t FROM conversations WHERE id = ?").bind(convId).first<{ t: string | null }>();
+    if (row?.t) target = String(row.t);
+    else if (target.includes('_')) return { ok: false, error: 'bad_target' }; // <post>_<person>: not a comment id
+  }
+  if (!/^[0-9_]{1,60}$/.test(target)) return { ok: false, error: 'bad_target' };
   const path = dm ? `${env.FB_PAGE_ID}/messages` : channel === 'ig_comment' ? `${target}/replies` : `${target}/comments`;
   const body = dm ? { recipient: { id: target }, messaging_type: 'RESPONSE', message: { text } } : { message: text };
   try {
@@ -616,6 +672,7 @@ export interface DraftMeta {
   intent?: 'price' | 'trial' | 'buy';
   flags: string[]; // handoff | lead | rag_failed | <filter reasons>
   rejected?: string; // a model answer the output filter stopped
+  followUp?: string; // a second DM sent right after the fixed price answer
   ms: number;
 }
 export interface Draft {
@@ -661,19 +718,28 @@ export async function draftFor(env: SocialEnv, convId: string, keepState = false
   const intent = intentOf(burst);
   // Price / buy / trial alone: the fixed answer. Mixed with other questions: the model answers
   // the rest and says the team sends prices (the output filter still stops any amount or trial).
-  if (intent && burst.split(/\s+/).filter(Boolean).length <= 10) {
-    d = { kind: 'fixed', text: FIXED[comment ? 'comment' : 'dm'][lang], meta: { lang, intent, flags: ['lead'], ms: 0 } };
+  // The fixed answer only once per conversation: after it, the model keeps the conversation going.
+  const told = [FIXED.dm.es, FIXED.dm.en, FIXED.comment.es, FIXED.comment.en];
+  const toldPrices = rows.some((r) => r.role !== 'user' && told.some((f) => r.content.startsWith(f)));
+  if (intent && !toldPrices && burst.split(/\s+/).filter(Boolean).length <= 10) {
+    d = {
+      kind: 'fixed',
+      text: FIXED[comment ? 'comment' : 'dm'][lang],
+      meta: { lang, intent, flags: ['lead'], ms: 0, followUp: comment ? undefined : followUp(lang, product) },
+    };
   } else if ((await hit(db, 'social-drafts', HOUR_MS)) > DRAFTS_PER_HOUR) {
     d = { kind: 'failed', text: SAFE[comment ? 'comment' : 'dm'][lang], meta: { lang, flags: ['rate_limited'], ms: 0 } };
   } else {
-    d = await llmDraft(env, { rows, firstNew, lang, comment, product, caption: info?.caption, channel: conv.channel, intent });
+    d = await llmDraft(env, { rows, firstNew, lang, comment, product, caption: info?.caption, channel: conv.channel, intent, toldPrices });
   }
+  if (comment) d.text = withTail(d.text, lang);
   d.meta.ms = Date.now() - t0;
+  const shown = draftShown(d);
   await (keepState
-    ? db.prepare('UPDATE conversations SET draft = ?1, draft_meta = ?2 WHERE id = ?3').bind(d.text, JSON.stringify(d.meta), convId)
+    ? db.prepare('UPDATE conversations SET draft = ?1, draft_meta = ?2 WHERE id = ?3').bind(shown, JSON.stringify(d.meta), convId)
     : db
         .prepare('UPDATE conversations SET draft = ?1, draft_kind = ?2, draft_at = ?3, draft_meta = ?4 WHERE id = ?5')
-        .bind(d.text, d.kind, Date.now(), JSON.stringify(d.meta), convId)
+        .bind(shown, d.kind, Date.now(), JSON.stringify(d.meta), convId)
   ).run();
   return d;
 }
@@ -684,18 +750,37 @@ const FIXED: Record<'dm' | 'comment', Record<Lang, string>> = {
     en: 'Thanks for reaching out! Our team shares pricing and plans directly, so someone will message you here today.',
   },
   comment: {
-    es: '¡Gracias! Escríbenos por mensaje directo y hoy mismo te damos todos los detalles.',
-    en: 'Thanks! Send us a DM and we’ll share all the details today.',
+    es: '¡Gracias por tu interés! Los precios y planes te los damos en privado.',
+    en: 'Thanks for your interest! We share pricing and plans privately.',
   },
 };
+// Every public reply ends like this (added in code, so the model never has to remember it).
+const COMMENT_TAIL: Record<Lang, string> = {
+  es: 'Escríbenos por mensaje directo y encuentra el link en nuestro perfil.',
+  en: 'Send us a DM, and you’ll find the link in our bio.',
+};
+function withTail(t: string, lang: Lang): string {
+  const tail = COMMENT_TAIL[lang];
+  if (t.includes(tail)) return t;
+  return `${t.trim()}${/[.!?…]$/.test(t.trim()) ? '' : '.'} ${tail}`;
+}
+// The CRM shows (and the team sends) both DMs as one text.
+export const draftShown = (d: Draft) => (d.meta.followUp ? `${d.text}\n\n${d.meta.followUp}` : d.text);
+// Sent right after the fixed price answer in a DM: the team needs to know the business.
+function followUp(lang: Lang, product: Product | null): string {
+  const name = product ? PRODUCT_NAMES[product] : null;
+  return lang === 'en'
+    ? `Meanwhile, tell me a bit more so the team can prepare the best option for you: what kind of business do you have, which city is it in, and ${name ? `what would you use ${name} for` : 'what do you need (POS, website, online store…)'}? You can also leave your email or WhatsApp if you like.`
+    : `Mientras tanto, cuéntame un poco más para que el equipo te prepare la mejor opción: ¿qué tipo de negocio tienes, en qué ciudad está y ${name ? `para qué usarías ${name}` : 'qué necesitas (caja/POS, página web, tienda en línea…)'}? Si quieres, déjanos también tu correo o WhatsApp.`;
+}
 const SAFE: Record<'dm' | 'comment', Record<Lang, string>> = {
   dm: {
-    es: '¡Gracias por escribirnos! Alguien del equipo te responde hoy por aquí.',
-    en: 'Thanks for your message! Someone from our team will reply here today.',
+    es: '¡Gracias por escribirnos! No tengo la respuesta exacta a eso, pero alguien del equipo te responde hoy por aquí con mucho gusto.',
+    en: 'Thanks for your message! I don’t have the exact answer to that, but someone from our team will gladly reply here today.',
   },
   comment: {
-    es: '¡Gracias por tu comentario! Si quieres más información, escríbenos por mensaje directo.',
-    en: 'Thanks for your comment! Send us a DM if you’d like more details.',
+    es: '¡Gracias por tu comentario!',
+    en: 'Thanks for your comment!',
   },
 };
 
@@ -752,7 +837,7 @@ Yammbo is a family of independent products for small businesses; each one has it
 Rules:
 - Write in the language stated at the end. Spanish: neutral, with tú (never vos, tenés, podés, escribí).
 - DM: 1 to 3 short sentences, plain text. COMMENT: it is public; one short sentence; never ask for personal data there.
-- Only state facts from the knowledge base below or the list above. If the answer is not there, say the team will answer here today and end with [[HANDOFF]].
+- Only state facts from the knowledge base below or the list above. If the answer is not there, say honestly that you don't have the exact answer to that question, but someone from the team will gladly answer it here today, and end with [[HANDOFF]].
 - Never give prices, amounts, discounts, trials or free periods, even if the knowledge base has them. Never invent phone numbers, WhatsApp numbers, countries, dates or features.
 - Account problems, refunds or anything about their data: point to support@yammbo.com.
 - No hashtags, no markdown, at most one emoji, no buzzwords. Links: only *.yammbo.com addresses.
@@ -760,7 +845,9 @@ Rules:
 - Thanks or emojis only: a short thank-you.
 - People write fast: typos, missing accents, slang and abbreviations (q, xq, pq, tmb, k, info, pls), voice-typing mistakes, Spanglish. Work out what they most likely mean ("kuanto questa el pos" = how much is the POS; "ase paginas" = do you make websites) and answer that. Never correct or mention their spelling.
 - If a message can reasonably mean two different things, or you cannot tell which product they mean, ask ONE short question to confirm instead of guessing (for example "¿Te refieres a la caja Yammbo POS o a la tienda en línea Yammbo Store?"). If it is unreadable, ask them kindly to tell you a bit more.
-- They may send several messages in a row: read them all and answer everything in ONE reply. Do not greet again if Yammbo already greeted them.`;
+- They may send several messages in a row: read them all and answer everything in ONE reply. Do not greet again if Yammbo already greeted them.
+- DMs only: when they are interested in a product, help them and get to know their business for the team: type of business, its name, city and country, how many locations or registers, what they use today and what they need. Ask one or two of these at a time, naturally, and never ask again for something they already told you. They may leave an email or WhatsApp for the team; never repeat their contact details back. Once they shared their details, thank them and say the team will contact them with the best option for their business.
+- COMMENTS: do not invite them to send a DM and do not mention the link in our profile: that sentence is added after your reply.`;
 
 async function llmDraft(
   env: SocialEnv,
@@ -773,6 +860,7 @@ async function llmDraft(
     caption?: string;
     channel: Channel;
     intent?: DraftMeta['intent'];
+    toldPrices?: boolean;
   },
 ): Promise<Draft> {
   const last = x.rows
@@ -791,9 +879,11 @@ async function llmDraft(
   const where = x.comment
     ? `This is a public COMMENT on our ${x.channel === 'ig_comment' ? 'Instagram' : 'Facebook'} post${x.product ? ` about ${PRODUCT_NAMES[x.product]}` : ''}.${x.caption ? `\nPost caption: ${x.caption.slice(0, 400)}` : ''}`
     : `This is a private ${x.channel === 'instagram' ? 'Instagram' : 'Messenger'} DM.`;
-  const priceNote = x.intent
-    ? `\n\nThey also asked about price, buying or a trial: do not answer that part; say someone from the team will ${x.comment ? 'share the details by DM (invite them to send one)' : 'message them here today with prices and plans'}. Answer the rest.`
-    : '';
+  const priceNote = !x.intent
+    ? ''
+    : x.toldPrices
+      ? `\n\nThey asked about price, buying or a trial again: Yammbo already said the team sends prices and plans. Do not give any; say it in a few words and keep helping and getting to know their business.`
+      : `\n\nThey also asked about price, buying or a trial: do not answer that part; say someone from the team will ${x.comment ? 'share the details privately' : 'message them here today with prices and plans'}. Answer the rest.`;
   const system = `${SOCIAL_CORE}\n\n${where}${priceNote}${buildKbSectionFromChunks(chunks)}\n\nLANGUAGE: reply ONLY in ${x.lang === 'en' ? 'English' : 'Spanish'}.`;
   const line = (r: { role: string; content: string }) => `${r.role === 'user' ? 'Them' : 'Yammbo'}: ${r.content.slice(0, 800)}`;
   const before = x.rows.slice(0, x.firstNew).map(line).join('\n');

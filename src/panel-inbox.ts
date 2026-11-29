@@ -12,7 +12,7 @@ import { PRODUCT_NAMES, type Product } from './page';
 import { retrieve, type KbChunk, type RagEnv } from './rag';
 import { SYS, isStrongId, type Mode } from './inbox';
 import { isValidId, type StoreEnv } from './store';
-import { draftFor, isSocialId, teamReply, type Channel } from './social';
+import { draftFor, draftShown, isSocialId, teamReply, type Channel } from './social';
 
 export interface InboxEnv extends StoreEnv, NotifyEnv, BrainEnv, RagEnv {}
 export interface Out {
@@ -405,7 +405,7 @@ export async function makeDraft(env: InboxEnv, id: string): Promise<Out> {
   if (conv.channel) {
     const d = await draftFor(env, id);
     if (!d) return fail('no_question', 400);
-    return ok({ text: d.text, provider: d.meta.provider ?? null, kind: d.kind, meta: d.meta });
+    return ok({ text: draftShown(d), provider: d.meta.provider ?? null, kind: d.kind, meta: d.meta });
   }
   const rows = (
     await db
