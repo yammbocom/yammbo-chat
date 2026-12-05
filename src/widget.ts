@@ -236,7 +236,7 @@ export const WIDGET_JS = `(function () {
   function saveHistory(h) { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(h.slice(-MAX_HISTORY))); } catch (_) {} }
   function friendlyErr(raw) { if (!raw) return t.errGeneric; try { var j = JSON.parse(raw); if (j && j.error) return j.error; } catch (_) {} return raw.length > 200 ? t.errGeneric : raw; }
   // Product of the page the widget is on (same mapping as the server, simplified).
-  var PAGE_HOST = { 'pos.yammbo.com': 'pos', 'store.yammbo.com': 'store', 'web.yammbo.com': 'web', 'bot.yammbo.com': 'yammbot', 'music.yammbo.com': 'music', 'tv.yammbo.com': 'tv', 'food.yammbo.com': 'food' };
+  var PAGE_HOST = { 'pos.yammbo.com': 'pos', 'store.yammbo.com': 'store', 'web.yammbo.com': 'web', 'bot.yammbo.com': 'yammbot', 'music.yammbo.com': 'music', 'tv.yammbo.com': 'tv', 'yammbo.tv': 'tv', 'www.yammbo.tv': 'tv', 'food.yammbo.com': 'food' };
   var PAGE_PATH = { web: 'web', store: 'store', pos: 'pos', music: 'music', tv: 'tv', food: 'food', bot: 'yammbot', yammbot: 'yammbot' };
   var PAGE_NAME = { pos: 'Yammbo POS', store: 'Yammbo Store', web: 'Yammbo Web', yammbot: 'Yammbot', music: 'Yammbo Music', tv: 'Yammbo TV', food: 'Yammbo Food' };
   function pageProduct() {

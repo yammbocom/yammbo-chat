@@ -11,7 +11,7 @@ Yammbo is a family of independent products for small businesses and creators. Ea
 - Yammbo Web — website builder with templates, drag-and-drop blocks and AI (web.yammbo.com)
 - Yammbot — replies for your business on WhatsApp, Messenger and Telegram with your own rules (Android app plus a web panel at bot.yammbo.com)
 - Yammbo Music — music, live radio and podcasts, with Chromecast (music.yammbo.com and an Android app)
-- Yammbo TV — films and series by subscription (tv.yammbo.com, plus apps for Android phones, Android TV and Windows)
+- Yammbo TV — films and series by subscription (yammbo.tv, plus apps for Android phones, Android TV and Windows)
 
 Yammbo Store works on top of Loyverse, the customer's own register; Yammbo POS is the full register in its own app. Loyverse may be mentioned: it is the customer's register and is in the public documentation.
 

@@ -27,6 +27,8 @@ const HOST_PRODUCT: Record<string, Product> = {
   'bot.yammbo.com': 'yammbot',
   'music.yammbo.com': 'music',
   'tv.yammbo.com': 'tv',
+  'yammbo.tv': 'tv',
+  'www.yammbo.tv': 'tv',
   'food.yammbo.com': 'food',
 };
 
